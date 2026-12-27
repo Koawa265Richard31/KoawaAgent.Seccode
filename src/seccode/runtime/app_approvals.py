@@ -247,6 +247,9 @@ def _approval_document(record: ApprovalRecord) -> dict:
         "turn_id": str(record.turn_id),
         "status": record.status.value,
         "tool_name": "",
+        # D9 #34: the operator-facing document carries the exact model call
+        # id, so an interactive CLI can name the tool waiting for approval.
+        "call_id": record.call_id,
         "action_digest": record.action_digest,
         "principal_id": record.principal_id,
         "policy_version": record.policy_version,

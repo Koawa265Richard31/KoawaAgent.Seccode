@@ -595,6 +595,10 @@ class TurnWorker:
                     if queued.last_resume_response is not None or resume is None
                     else resume.pending_tool_calls
                 ),
+                # #34: the recorder's live projection must equal the reducer's
+                # replay for the same checkpoint, so a recovered run starts
+                # with the same final_text the seed above already carries.
+                final_text=None if resume is None else resume.final_text,
                 phase=resume_phase,
                 provider=resolved_provider,
                 model=resolved_model,

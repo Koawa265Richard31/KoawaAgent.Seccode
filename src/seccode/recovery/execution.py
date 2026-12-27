@@ -547,6 +547,7 @@ class DurableExecutionRecorder:
         input_tokens: int = 0,
         output_tokens: int = 0,
         pending_calls: Sequence[Mapping[str, Any]] = (),
+        final_text: str | None = None,
         phase: RunPhase | None = None,
         provider: str | None = None,
         model: str | None = None,
@@ -575,7 +576,13 @@ class DurableExecutionRecorder:
         self.phase = phase or (
             RunPhase.READY_FOR_TOOL if self.pending_calls else RunPhase.READY_FOR_MODEL
         )
-        self.final_text: str | None = None
+        # A resumed run starts from the recovered projection; its final_text
+        # rides the model turn fact the previous run committed.  Initializing
+        # it to None here diverged from the reducer's replay and made the next
+        # checkpoint publish fail as checkpoint_projection_mismatch (#34).
+        self.final_text: str | None = (
+            None if final_text is None else redact_text(final_text) or None
+        )
         self._attempt = attempt if attempt is not None else 1
         if not self.store.read_stream(StreamId("run-execution", turn_id), limit=1):
             seed = execution_seed(
@@ -587,6 +594,7 @@ class DurableExecutionRecorder:
                 output_tokens=output_tokens,
                 phase=self.phase,
                 pending_calls=pending_calls,
+                final_text=final_text,
                 provider=provider,
                 model=model,
                 max_output_tokens=max_output_tokens,

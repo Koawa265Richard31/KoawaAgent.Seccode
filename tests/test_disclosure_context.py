@@ -17,26 +17,26 @@ from contextlib import closing
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.context.compaction import (
+from seccode.context.compaction import (
     AuthoritativeProjection,
     Compactor,
     rebuild_after_restart,
 )
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.disclosure import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.disclosure import (
     FILE_CONTENT_WITHHELD_NOTICE,
     DisclosureMode,
     DisclosureVerdict,
     decide_file_disclosure,
 )
-from koawa_agent_v2.execution.loop import (
+from seccode.execution.loop import (
     AgentLoop,
     AgentLoopLimits,
     ToolExecutionContext,
 )
-from koawa_agent_v2.execution.worker import TurnWorker, recheck_recovered_context
-from koawa_agent_v2.model.protocol import (
+from seccode.execution.worker import TurnWorker, recheck_recovered_context
+from seccode.model.protocol import (
     AssistantMessage,
     AssistantTextItem,
     FinishReason,
@@ -47,17 +47,17 @@ from koawa_agent_v2.model.protocol import (
     ToolResultMessage,
     UserMessage,
 )
-from koawa_agent_v2.recovery import CheckpointStore, DurableExecutionRecorder
-from koawa_agent_v2.recovery.coordinator import RecoveryCoordinator
-from koawa_agent_v2.runtime.memory import MemoryConfig
-from koawa_agent_v2.runtime.session import (
+from seccode.recovery import CheckpointStore, DurableExecutionRecorder
+from seccode.recovery.coordinator import RecoveryCoordinator
+from seccode.runtime.memory import MemoryConfig
+from seccode.runtime.session import (
     SessionHistory,
     SessionHistoryLimits,
     SessionTurn,
     SummaryRecord,
 )
-from koawa_agent_v2.runtime.turn_summary import summarize_with_model
-from koawa_agent_v2.tools.repository import build_repository_tool_registry
+from seccode.runtime.turn_summary import summarize_with_model
+from seccode.tools.repository import build_repository_tool_registry
 from tests.test_agent_loop import ScriptedClient, _final_script
 
 CANARY = "REAL-ORDER-CANARY-4401"
@@ -365,7 +365,7 @@ class ReadFileDisclosureTest(unittest.TestCase):
                     self.assertEqual(5, len(read["content"].splitlines()))
 
     def test_persistent_redact_text_keeps_short_and_symbol_credentials(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         for raw in (
             "password=opaque",
@@ -402,10 +402,10 @@ class ReadFileDisclosureTest(unittest.TestCase):
         self.assertEqual(2, len(restricted["content"].splitlines()))
 
     def test_repository_source_scan_under_full_mode_rewrites_nothing(self) -> None:
-        # Measured on this repository: 221 src/koawa_agent_v2/**/*.py files,
+        # Measured on this repository: 221 src/seccode/**/*.py files,
         # 0 rewritten lines.  Any future literal credential fixture shows up
         # here so it must be explained instead of silently rewritten.
-        root = Path(__file__).resolve().parents[1] / "src" / "koawa_agent_v2"
+        root = Path(__file__).resolve().parents[1] / "src" / "seccode"
         files = sorted(root.rglob("*.py"))
         self.assertGreater(len(files), 200)
         changed: list[tuple[str, int, str, str]] = []
@@ -969,8 +969,8 @@ class CompactionAndSummaryDisclosureTest(unittest.TestCase):
         import shutil
         import subprocess
 
-        from koawa_agent_v2.disclosure import DisclosureRecipient
-        from koawa_agent_v2.runtime.unified import UnifiedAgentRuntime
+        from seccode.disclosure import DisclosureRecipient
+        from seccode.runtime.unified import UnifiedAgentRuntime
 
         executable = shutil.which("git")
         if executable is None:
@@ -1066,7 +1066,7 @@ class CompactionAndSummaryDisclosureTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(0, client.calls)
 
-        from koawa_agent_v2.runtime.session import (
+        from seccode.runtime.session import (
             SessionHistoryError,
             summarize_via_client,
         )
@@ -1088,7 +1088,7 @@ class RedactionRuleReworkTest(unittest.TestCase):
     """Issue #56 round 2: strict persisted/non-source policy + literal source."""
 
     def test_persisted_redact_text_strict_values(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         samples = (
             ("password=hello.world", "hello.world"),
@@ -1224,7 +1224,7 @@ class RedactionRuleReworkTest(unittest.TestCase):
                 self.assertEqual(3, mutated.withheld_lines)
 
     def test_source_extension_whitelist_lives_in_redaction(self) -> None:
-        from koawa_agent_v2.recovery.redaction import (
+        from seccode.recovery.redaction import (
             SOURCE_EXTENSIONS,
             is_source_path,
         )
@@ -1552,7 +1552,7 @@ class UrlPunctuationRedactionTest(unittest.TestCase):
     def test_redact_text_matches_credential_urls_with_punctuation_userinfo(
         self,
     ) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         cases = (
             (
@@ -1603,7 +1603,7 @@ class RecipientEndpointSanitizationTest(unittest.TestCase):
     """Issue #56 round 6: persisted endpoints never keep userinfo bytes."""
 
     def test_hostless_and_malformed_endpoints_drop_raw_input(self) -> None:
-        from koawa_agent_v2.disclosure import DisclosureRecipient
+        from seccode.disclosure import DisclosureRecipient
 
         for raw in (
             "http://user:secret@/v1",
@@ -1630,7 +1630,7 @@ class CredentialKeyVocabularyAlignmentTest(unittest.TestCase):
     def test_sensitive_keys_are_redacted_in_text_and_non_source_files(
         self,
     ) -> None:
-        from koawa_agent_v2.recovery.redaction import (
+        from seccode.recovery.redaction import (
             _SENSITIVE_KEY,
             redact_text,
         )
@@ -1666,7 +1666,7 @@ class CredentialKeyVocabularyAlignmentTest(unittest.TestCase):
                     self.assertIn("[REDACTED]", result.content)
 
     def test_secret_key_forms_are_redacted(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         self.assertEqual(
             "SECRET_KEY=[REDACTED]", redact_text("SECRET_KEY=supersecret"),
@@ -1691,7 +1691,7 @@ class CredentialKeyVocabularyAlignmentTest(unittest.TestCase):
                 )
 
     def test_underscore_boundary_keys_are_redacted_everywhere(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         self.assertEqual(
             "_password=[REDACTED]", redact_text("_password=hunter2"),
@@ -1776,7 +1776,7 @@ class PrefixedAndTripleQuotedSourceLiteralTest(unittest.TestCase):
     def test_cr_only_and_other_splitlines_boundaries_keep_line_mapping(
         self,
     ) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         cr = 'token = """\rsecret-in-cr-file\r"""\r'
         expected_cr = 'token = """\r[REDACTED]\r"""\r'
@@ -1849,7 +1849,7 @@ class StrictUnquotedPhraseRedactionTest(unittest.TestCase):
     """Issue #56 round 6: unquoted space-containing values go to line end."""
 
     def test_strict_text_redacts_unquoted_phrase_to_end_of_line(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         self.assertEqual(
             "secret: [REDACTED]",
@@ -1940,7 +1940,7 @@ class MultilineLiteralSameLineRulesTest(unittest.TestCase):
     def test_redact_text_same_line_credentials_run_with_multiline_literal(
         self,
     ) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         self.assertEqual(
             'api_key="[REDACTED]"; password="""\n[REDACTED]\n"""',
@@ -1954,7 +1954,7 @@ class UnclosedTripleQuotedStrictValueTest(unittest.TestCase):
     def test_unclosed_triple_quoted_values_are_redacted_in_strict_rule(
         self,
     ) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         samples = (
             'password = f"""secret',
@@ -1975,7 +1975,7 @@ class UnclosedTripleQuotedStrictValueTest(unittest.TestCase):
                         self.assertNotIn("secret", result.content)
 
     def test_closed_triple_quoted_literals_keep_literal_rule(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         self.assertEqual(
             'password = """[REDACTED]"""',
@@ -2015,7 +2015,7 @@ class ColonPhraseWithFollowingAssignmentTest(unittest.TestCase):
     def test_colon_phrase_is_redacted_without_swallowing_next_key(
         self,
     ) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         cases = (
             (
@@ -2050,7 +2050,7 @@ class ColonPhraseWithFollowingAssignmentTest(unittest.TestCase):
                 self.assertNotIn("my pass phrase", result.content)
 
     def test_real_type_annotations_still_redact_after_equals(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         self.assertEqual(
             'token: str = "[REDACTED]"',
@@ -2114,7 +2114,7 @@ class SourceIdentifierNotCredentialKeyTest(unittest.TestCase):
                 self.assertEqual(source, result.content)
 
     def test_boundary_keys_and_real_literals_still_redacted(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         self.assertEqual(
             "_password=[REDACTED]", redact_text("_password=hunter2"),
@@ -2156,7 +2156,7 @@ class SharedKeySyntaxAlignmentTest(unittest.TestCase):
     """Issue #56 follow-up: text/file and JSON share one key syntax."""
 
     def test_dotted_keys_agree_between_text_files_and_json(self) -> None:
-        from koawa_agent_v2.recovery.redaction import (
+        from seccode.recovery.redaction import (
             redact_arguments_json,
             redact_text,
         )
@@ -2190,7 +2190,7 @@ class SharedKeySyntaxAlignmentTest(unittest.TestCase):
                     )
 
     def test_shared_vocabulary_variants_agree_across_rules(self) -> None:
-        from koawa_agent_v2.recovery.redaction import (
+        from seccode.recovery.redaction import (
             _SENSITIVE_KEY,
             _SENSITIVE_WORDS,
             redact_arguments_json,
@@ -2249,7 +2249,7 @@ class PemBoundaryLineEndingTest(unittest.TestCase):
     """Issue #56 follow-up: PEM body lines keep their original ending."""
 
     def test_form_feed_boundary_keeps_line_count(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_text
+        from seccode.recovery.redaction import redact_text
 
         content = (
             "-----BEGIN RSA PRIVATE KEY-----\x0c"
@@ -2283,7 +2283,7 @@ class RealDataRedactedResidualTest(unittest.TestCase):
     """Issue #56 follow-up: residual text after [REDACTED] is replaced too."""
 
     def test_residual_after_real_data_marker_is_redacted(self) -> None:
-        from koawa_agent_v2.recovery.redaction import redact_real_data_line
+        from seccode.recovery.redaction import redact_real_data_line
 
         self.assertEqual(
             "DATABASE_URL=[REDACTED]",

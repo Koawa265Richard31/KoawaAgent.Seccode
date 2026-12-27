@@ -14,9 +14,9 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-from koawa_agent_v2.control.models import TERMINAL_TURN_STATUSES, TurnStatus
-from koawa_agent_v2.runtime import cli
-from koawa_agent_v2.runtime.app import AppRuntime
+from seccode.control.models import TERMINAL_TURN_STATUSES, TurnStatus
+from seccode.runtime import cli
+from seccode.runtime.app import AppRuntime
 from tests.test_lane_f_wiring import _DelegatingModel, _config, _init_repo
 
 
@@ -29,7 +29,7 @@ class Rework8FreshProcessResumeTest(unittest.TestCase):
     """
 
     def _fixture(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r8-resume-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r8-resume-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -131,7 +131,7 @@ class Rework8WaitingGuidanceTest(unittest.TestCase):
     CLI help must document the ok=false exit-1 convention."""
 
     def _fixture(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r8-guide-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r8-guide-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -166,7 +166,7 @@ class Rework8WaitingGuidanceTest(unittest.TestCase):
                 staticmethod(lambda *a, **k: app),
             ), redirect_stdout(out):
                 code = cli.main([
-                    "koawa-agent-v2",
+                    "seccode",
                     "run",
                     "--config",
                     "unused.json",
@@ -193,7 +193,7 @@ class Rework8WaitingGuidanceTest(unittest.TestCase):
                 out = io.StringIO()
                 with redirect_stdout(out):
                     with self.assertRaises(SystemExit) as caught:
-                        cli.main(["koawa-agent-v2", command, "--help"])
+                        cli.main(["seccode", command, "--help"])
                 self.assertEqual(0, caught.exception.code)
                 # argparse wraps the description; compare on one line.
                 text = " ".join(out.getvalue().split())
@@ -203,7 +203,7 @@ class Rework8WaitingGuidanceTest(unittest.TestCase):
 
 class Rework8GenerationCleanupTest(unittest.TestCase):
     def test_parent_generations_cleared_after_terminal_parents(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r8-gen-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r8-gen-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()

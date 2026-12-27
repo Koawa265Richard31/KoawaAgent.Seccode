@@ -12,13 +12,13 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.control.models import TERMINAL_TURN_STATUSES, TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
-from koawa_agent_v2.runtime.delegation import ThreadDelegationRuntime
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.control.models import TERMINAL_TURN_STATUSES, TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
+from seccode.runtime.delegation import ThreadDelegationRuntime
 from tests.test_async_dispatch import MutableClock, RecordingTurnExecutor
 from tests.test_lane_f_wiring import _DelegatingModel, _config, _init_repo
 
@@ -46,7 +46,7 @@ def _first_thread_id(app):
 
 class Rework4BackgroundDriverExceptionTest(unittest.TestCase):
     def _fixture(self, *, max_in_flight: int = 2):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-rework4-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-rework4-")
         self.addCleanup(temporary.cleanup)
         store = SqliteEventStore(Path(temporary.name) / "db.sqlite3")
         clock = MutableClock(datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc))
@@ -172,7 +172,7 @@ class Rework4BackgroundDriverExceptionTest(unittest.TestCase):
 
 class Rework4CliPendingSwitchTest(unittest.TestCase):
     def test_pending_turn_prints_after_switch_back_without_duplicate_history(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r4-switch-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r4-switch-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()

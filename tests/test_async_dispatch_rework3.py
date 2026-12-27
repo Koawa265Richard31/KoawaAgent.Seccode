@@ -14,16 +14,16 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentState
-from koawa_agent_v2.agents.turn_wait import WAIT_REGISTERED
-from koawa_agent_v2.authorization.policy import Decision
-from koawa_agent_v2.control.models import TERMINAL_TURN_STATUSES, TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
-from koawa_agent_v2.runtime.delegation import ThreadDelegationRuntime
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentState
+from seccode.agents.turn_wait import WAIT_REGISTERED
+from seccode.authorization.policy import Decision
+from seccode.control.models import TERMINAL_TURN_STATUSES, TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
+from seccode.runtime.delegation import ThreadDelegationRuntime
 from tests.test_async_dispatch import MutableClock, RecordingTurnExecutor
 from tests.test_lane_f_wiring import _DelegatingModel, _TextModel, _config, _init_repo
 
@@ -43,7 +43,7 @@ def _interactive(app, commands):
 
 class Rework3SerializedAdvanceTest(unittest.TestCase):
     def _runtime_fixture(self, *, max_in_flight: int = 2):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-rework3-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-rework3-")
         self.addCleanup(temporary.cleanup)
         store = SqliteEventStore(Path(temporary.name) / "db.sqlite3")
         clock = MutableClock(datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc))
@@ -88,7 +88,7 @@ class Rework3SerializedAdvanceTest(unittest.TestCase):
         return child_id
 
     def test_release_scan_during_command_advance_does_not_run_same_child(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r3-cmd-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r3-cmd-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -477,7 +477,7 @@ class Rework3SerializedAdvanceTest(unittest.TestCase):
 
 class Rework3CliTrackingTest(unittest.TestCase):
     def test_thread_switch_premarks_loaded_terminal_turns(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r3-switch-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r3-switch-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -496,7 +496,7 @@ class Rework3CliTrackingTest(unittest.TestCase):
         self.assertIn('"turns": 1', text)
 
     def test_waiting_turn_prints_once_and_never_waiting_turn_is_silent(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r3-cli-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r3-cli-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -573,7 +573,7 @@ class Rework3CliTrackingTest(unittest.TestCase):
             _runtime_config,
         )
 
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r3-approval-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r3-approval-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()

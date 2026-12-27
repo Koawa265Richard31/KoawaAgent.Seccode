@@ -10,18 +10,18 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.turn_wait import WAIT_ADVANCE
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.delegation import ThreadDelegationRuntime
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.turn_wait import WAIT_ADVANCE
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.delegation import ThreadDelegationRuntime
 from tests.test_async_dispatch import MutableClock, RecordingTurnExecutor
 
 
 class Rework6CancelWindowTest(unittest.TestCase):
     def _prepare(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r6-cancel-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r6-cancel-")
         self.addCleanup(temporary.cleanup)
         store = SqliteEventStore(Path(temporary.name) / "db.sqlite3")
         clock = MutableClock(datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc))

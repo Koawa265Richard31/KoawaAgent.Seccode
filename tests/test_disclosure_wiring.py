@@ -26,9 +26,9 @@ from pathlib import Path
 from unittest import mock
 from uuid import UUID
 
-from koawa_agent_v2.control.event_store import EventStoreError, StreamId
-from koawa_agent_v2.disclosure import DisclosureMode, recipient_from_provider
-from koawa_agent_v2.model.protocol import (
+from seccode.control.event_store import EventStoreError, StreamId
+from seccode.disclosure import DisclosureMode, recipient_from_provider
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     ItemCompleted,
@@ -41,12 +41,12 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.retrieval.projection import (
+from seccode.retrieval.projection import (
     PROJECTION_PUBLISHED_EVENT,
     ResultProjectionStore,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -56,7 +56,7 @@ from koawa_agent_v2.runtime.config import (
     TestProfileConfig,
     load_runtime_config,
 )
-from koawa_agent_v2.runtime.turn_conclusion import TurnConclusionStore
+from seccode.runtime.turn_conclusion import TurnConclusionStore
 
 
 def _git(root: Path, *arguments: str) -> None:
@@ -188,7 +188,7 @@ def _turn_created_events(store) -> list:
 
 class DisclosureWiringTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-wire-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="seccode-wire-")
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name)
 
@@ -243,8 +243,8 @@ class DisclosureWiringTest(unittest.TestCase):
             )
 
     def test_unified_runtime_records_configured_mode_and_recipient(self) -> None:
-        from koawa_agent_v2.disclosure import DisclosureRecipient
-        from koawa_agent_v2.runtime.unified import UnifiedAgentRuntime
+        from seccode.disclosure import DisclosureRecipient
+        from seccode.runtime.unified import UnifiedAgentRuntime
 
         repo = _init_repo(self.base / "unified-repo")
         recipient = DisclosureRecipient(
@@ -435,7 +435,7 @@ class DisclosureWiringTest(unittest.TestCase):
         )
 
     def test_cli_summary_marker_writes_mode_and_recipient(self) -> None:
-        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+        from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
 
         repo = _init_repo(self.base / "cli-write-repo")
         config = _config(
@@ -475,7 +475,7 @@ class DisclosureWiringTest(unittest.TestCase):
         summary_recipient,
         db_name: str,
     ):
-        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+        from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
 
         config = _config(
             repo,
@@ -524,7 +524,7 @@ class DisclosureWiringTest(unittest.TestCase):
             app.close()
 
     def test_cli_initial_history_uses_configured_mode(self) -> None:
-        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+        from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
         from uuid import uuid4
 
         repo = _init_repo(self.base / "cli-init-repo")
@@ -601,7 +601,7 @@ class DisclosureWiringTest(unittest.TestCase):
 
 class DisclosureWiringReworkTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="koawa-wire-r2-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="seccode-wire-r2-")
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name)
 
@@ -675,20 +675,20 @@ class DisclosureWiringReworkTest(unittest.TestCase):
         from datetime import datetime, timezone
         from uuid import NAMESPACE_URL, uuid4, uuid5
 
-        from koawa_agent_v2.control.durable_json import canonical_json_bytes_v1
-        from koawa_agent_v2.control.event_store import (
+        from seccode.control.durable_json import canonical_json_bytes_v1
+        from seccode.control.event_store import (
             EventMetadata,
             IdempotencyConflict,
             NewEvent,
             StreamWrite,
         )
-        from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-        from koawa_agent_v2.disclosure import DisclosureRecipient
-        from koawa_agent_v2.retrieval.projection import (
+        from seccode.control.sqlite_store import SqliteEventStore
+        from seccode.disclosure import DisclosureRecipient
+        from seccode.retrieval.projection import (
             build_published_payload,
         )
 
-        with tempfile.TemporaryDirectory(prefix="koawa-wire-legacy-") as raw:
+        with tempfile.TemporaryDirectory(prefix="seccode-wire-legacy-") as raw:
             store = SqliteEventStore(Path(raw) / "legacy.sqlite3")
             turn_id, thread_id, run_id = uuid4(), uuid4(), uuid4()
             body_ref = {
@@ -775,8 +775,8 @@ class DisclosureWiringReworkTest(unittest.TestCase):
     def test_unified_runtime_restricted_child_turn_records_restricted(
         self,
     ) -> None:
-        from koawa_agent_v2.disclosure import DisclosureRecipient
-        from koawa_agent_v2.runtime.unified import UnifiedAgentRuntime
+        from seccode.disclosure import DisclosureRecipient
+        from seccode.runtime.unified import UnifiedAgentRuntime
 
         repo = _init_repo(self.base / "unified-restricted-repo")
         recipient = DisclosureRecipient(

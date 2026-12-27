@@ -12,8 +12,10 @@ import traceback
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from uuid import UUID
 
 from ..mcp.activation import ActivationView
+from ..plan import PlanBoard, ThreadPlanSession
 from .assembly import (
     ActivationPending,
     AssembledRuntime,
@@ -24,6 +26,7 @@ from .assembly import (
     preflight_execution_activation,
 )
 from .config import RuntimeConfig, load_runtime_config
+from .session import SessionHistory
 
 EventSink = Callable[[object], None]
 
@@ -81,6 +84,9 @@ class AppRuntimeBase:
         self._reasoning_sink = reasoning_sink
         self._launcher_builder = launcher_builder
         self._execution_plane: AssembledRuntime | None = None
+        # D24 W1 / #25: 当前线程的计划会话（板面 journal 归属），在执行面
+        # 装配后随第一次 chat/线程切换建立。
+        self._plan_session: ThreadPlanSession | None = None
         # Turns started through chat() resume without the D5 completion gate.
         self._chat_turn_ids: set = set()
         # WP-D/R1: per-turn result-projection publication status, exposed on
@@ -121,6 +127,36 @@ class AppRuntimeBase:
         """Hook for command groups to wire assembly-level executors."""
 
         return None
+
+    def plan_board(self) -> PlanBoard | None:
+        """执行面的计划板；执行面未装配时返回 None，绝不因此装配执行面。
+
+        #25: 计划板归执行面所有（控制面不转发），这里给出显式访问方式，
+        会话层与测试不再触碰 app._execution_plane 私有属性；status/doctor
+        等控制命令的惰性装配语义保持不变。
+        """
+        execution = self._execution_plane
+        return None if execution is None else execution.plan_board
+
+    def bind_plan_session(
+        self, thread_id: UUID, *, history: SessionHistory | None = None,
+    ) -> str | None:
+        """把执行面的计划板接到 thread 的持久计划 journal（#25 会话绑定）。
+
+        必须在回合首次工具执行前调用：板面从该线程的 journal 恢复，写前
+        钩子指向该线程的写入目标，history 的上下文投影读同一块板面。执行面
+        未装配时不装配（返回 None，之后首轮 chat 会补绑定）；绑定退化时
+        返回稳定 PlanError 码，chat 把它带进回合结果 payload。
+        """
+        board = self.plan_board()
+        if not isinstance(board, PlanBoard):
+            return None
+        if self._plan_session is None or self._plan_session.board is not board:
+            self._plan_session = ThreadPlanSession(self.assembled.store, board)
+        code = self._plan_session.attach(thread_id)
+        if history is not None:
+            history.plan_projection = self._plan_session.projection
+        return code
 
     def _mode_facade(self, unavailable_code: str) -> object:
         execution = self._ensure_execution_plane()

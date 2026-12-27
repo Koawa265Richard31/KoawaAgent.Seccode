@@ -152,6 +152,9 @@ class TurnCommands:
             )
             self._chat_turn_ids.add(queued.turn_id)
             execution = self._ensure_execution_plane()
+            # #25: 首次工具执行前把执行面计划板接到本线程的持久 journal，
+            # 并让会话投影读同一块板面；退化码随回合结果 payload 上报。
+            plan_error = self.bind_plan_session(resolved_thread, history=history)
             base_context = (
                 history.context_items() if history is not None else ()
             )
@@ -170,7 +173,16 @@ class TurnCommands:
                 execution, build_worker, queued.turn_id, queued.version,
                 event_sink,
             )
-            return self._truth_outcome(result)
+            outcome = self._truth_outcome(result)
+            if plan_error is not None:
+                outcome = CommandOutcome(
+                    outcome.ok, outcome.code,
+                    {
+                        **outcome.payload,
+                        "plan_session": {"ok": False, "code": plan_error},
+                    },
+                )
+            return outcome
         except _ActivationPendingError as exc:
             return _activation_pending_outcome(exc)
         except (

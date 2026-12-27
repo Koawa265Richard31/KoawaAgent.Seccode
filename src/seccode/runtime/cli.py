@@ -782,7 +782,6 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
         recipient_from_provider,
         recorded_recipient,
     )
-    from ..plan import PlanDurableJournal, PlanError
 
     config = app.config
     recipient = recipient_from_provider(config.provider)
@@ -931,31 +930,10 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
     if preloaded_summaries:
         history.preload_summaries(preloaded_summaries)
 
-    # D24 W1: bind the assembly-owned plan board to the durable thread stream
-    # and project it into every context build. Journal load/bind failure is
-    # non-fatal (session proceeds with an in-memory plan) but is reported.
-    plan_board = getattr(app.assembled, "plan_board", None)
-    if plan_board is not None:
-        plan_journal = None
-        if thread_id is not None:
-            try:
-                plan_journal = PlanDurableJournal(app.assembled.store, thread_id)
-                persisted = plan_journal.load()
-            except PlanError as error:
-                print(
-                    _json.dumps(
-                        {"ok": False, "code": error.code}, sort_keys=True
-                    )
-                )
-                persisted = ()
-                plan_journal = None
-            plan_board.restore(persisted)
-            if plan_journal is not None:
-                try:
-                    plan_board.bind_journal(plan_journal.append)
-                except PlanError:
-                    pass
-        history.plan_projection = plan_board.authoritative_projection
+    # D24 W1 / #25: the plan board lives on the lazily assembled execution
+    # plane, so journal restore/binding and the session projection attach at
+    # chat time (before the turn's first tool execution) via
+    # app.bind_plan_session — control commands keep their lazy startup.
 
     # D24 W2: repo-root AGENTS.md enters as untrusted, redacted project data.
     project_note = load_project_note(
@@ -1238,9 +1216,18 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 )
                 thread_id = candidate
                 history = loaded
+                # #25: 计划归属跟随线程——切线程时立即恢复目标线程的计划并
+                # 切换 journal 写入目标（执行面已装配时）；退化码如实打印。
+                plan_error = app.bind_plan_session(candidate, history=loaded)
                 _track_active_turn(active_turn_id)
                 _remember_loaded_turns(history)
                 print(f"switched to thread {thread_id}")
+                if plan_error is not None:
+                    print(
+                        _json.dumps(
+                            {"ok": False, "code": plan_error}, sort_keys=True
+                        )
+                    )
             except (ValueError, SessionHistoryError) as exc:
                 print(f"cannot switch thread: {getattr(exc, 'code', exc)}")
             continue

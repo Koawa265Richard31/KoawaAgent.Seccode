@@ -215,6 +215,12 @@ class TurnCommands:
             # Recovery may have resumed a PAUSED waiting-for-child parent
             # Turn; re-read it so the execute fence uses the current version.
             current = self.assembled.runtime.get_turn(resolved)
+            if current.status is TurnStatus.PAUSED:
+                parked = self._drive_parked_parent(
+                    execution, resolved, current, event_sink,
+                )
+                if parked is not None:
+                    return parked
             if current.status is TurnStatus.RUNNING:
                 claimed = self._claim_stale(resolved)
                 result = self._execute(
@@ -237,6 +243,46 @@ class TurnCommands:
             return _failure(exc)
         except (ValueError, AttributeError):
             return CommandOutcome(False, "invalid_turn_id", {})
+
+    def _drive_parked_parent(
+        self,
+        execution,
+        turn_id: UUID,
+        current,
+        event_sink: EventSink | None,
+    ) -> CommandOutcome | None:
+        """Resume a parent parked on delegated children (#51 review round 6).
+
+        A fresh process has no slot-release event to wake it: resume replays
+        the same advance ``_run_worker`` performs after a pause.  When the
+        parent is re-queued this thread executes it to its terminal state and
+        returns the real result; when capacity is still short the parked
+        parent is reported as ``turn_waiting_for_child``.  ``None`` when the
+        pause is not a waiting-for-child pause (other callers decide).
+        """
+
+        delegation = getattr(execution, "delegation", None)
+        pause_reason = getattr(delegation, "pause_reason", None)
+        if (
+            not callable(pause_reason)
+            or pause_reason(turn_id) != "waiting_for_child"
+        ):
+            return None
+        advance = getattr(execution, "advance_waiting_parent", None)
+        if not callable(advance):
+            return None
+        if advance(turn_id) is TurnStatus.QUEUED:
+            queued = self.assembled.runtime.get_turn(turn_id)
+            if queued.status is TurnStatus.QUEUED:
+                result = self._execute(
+                    queued.turn_id, queued.version, event_sink,
+                )
+                return self._truth_outcome(result)
+        try:
+            latest = self.assembled.runtime.get_turn(turn_id)
+        except Exception:
+            latest = current
+        return self._truth_outcome(TurnWorkerResult(latest, None))
 
     def cancel(self, turn_id: str | UUID) -> CommandOutcome:
         try:
@@ -367,6 +413,12 @@ class TurnCommands:
         event_sink: EventSink | None,
     ) -> TurnWorkerResult:
         execution = self._ensure_execution_plane()
+        # A Turn no worker can start (operator pause, interrupt, already
+        # terminal) must surface as a stable-code command failure instead of
+        # InvalidTransition escaping ``start_turn`` (#51 review round 6).
+        current = self.assembled.runtime.get_turn(turn_id)
+        if current.status not in (TurnStatus.QUEUED, TurnStatus.RUNNING):
+            raise RuntimeAssemblyError("turn_not_startable")
         standing = self._standing_context()
         # Audit F16: chat/resume turns must keep the D22 anti-hallucination
         # claim gate the first chat turn already has (chat passes
@@ -463,6 +515,17 @@ class TurnCommands:
             "wait_id": wait.get("wait_id"),
             "complete": bool(wait.get("complete")),
             "children": children,
+            # ok=false with this code is a parked parent, not a failed task:
+            # the payload carries the way to continue it, so a one-shot run /
+            # resume caller knows the next step (#51 review round 6).
+            "next": {
+                "action": "resume",
+                "command": f"resume --turn-id {turn.turn_id}",
+                "note": (
+                    "父回合因子回合尚未收场而暂停,本次命令没有产出任务结果;"
+                    "等执行名额释放后用上面的命令续跑。"
+                ),
+            },
         })
         return payload
 
@@ -478,6 +541,9 @@ class TurnCommands:
         truth = RuntimeTruthVerifier(
             self.assembled.runtime, self.assembled.store
         ).read(result.turn.turn_id)
+        # A parent Turn that reached a terminal state on this command thread
+        # keeps no driver: let delegation drop its per-parent bookkeeping.
+        self._settle_parent_driver_state(truth.turn.turn_id)
         if truth.turn.status is TurnStatus.PAUSED:
             waiting = self._waiting_for_child_outcome(truth.turn)
             if waiting is not None:
@@ -518,6 +584,23 @@ class TurnCommands:
             # 写入时机只在该 Turn 成功完成后；重复写回由写回账本幂等处理。
             self._finalize_write_delivery(payload, truth.turn.turn_id)
         return CommandOutcome(completed, truth.outcome_code, payload)
+
+    def _settle_parent_driver_state(self, turn_id: UUID) -> None:
+        """Hand a settled Turn's delegation bookkeeping back for cleanup.
+
+        Terminal parent Turns keep their driver-generation entry only while
+        some driver may still need it; command threads settle here, background
+        continuations settle in their own exit path (delegation module).
+        """
+
+        execution = self._execution_plane
+        delegation = (
+            None if execution is None
+            else getattr(execution, "delegation", None)
+        )
+        settle = getattr(delegation, "settle_parent_turn", None)
+        if callable(settle):
+            settle(turn_id)
 
     def _claim_stale(self, turn_id: UUID):
         checkpoints = CheckpointStore(self.assembled.store)

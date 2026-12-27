@@ -421,11 +421,36 @@ def _real_main(argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(prog="koawa-agent-v2")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    run_parser = subparsers.add_parser("run")
+    run_parser = subparsers.add_parser(
+        "run",
+        help=(
+            "run one task (ok=false exits 1, including the parent turn "
+            "waiting for its child turns)"
+        ),
+        description=(
+            "Run one task. ok=false exits 1; that includes the parent turn "
+            "waiting for its child turns (code=turn_waiting_for_child), "
+            "which is a parked parent rather than a failed task: the payload "
+            "carries next with the resume command to continue it."
+        ),
+    )
     run_parser.add_argument("--config", required=True)
     run_parser.add_argument("--task", default=None)
     run_parser.add_argument("--task-file", default=None)
-    resume_parser = subparsers.add_parser("resume")
+    resume_parser = subparsers.add_parser(
+        "resume",
+        help=(
+            "resume one turn (ok=false exits 1, including the parent turn "
+            "waiting for its child turns)"
+        ),
+        description=(
+            "Resume one turn by id. ok=false exits 1; that includes the "
+            "parent turn waiting for its child turns "
+            "(code=turn_waiting_for_child), which is a parked parent rather "
+            "than a failed task: the payload carries next with the resume "
+            "command to retry once capacity frees."
+        ),
+    )
     resume_parser.add_argument("--config", required=True)
     resume_parser.add_argument("--turn-id", required=True)
     cancel_parser = subparsers.add_parser("cancel")

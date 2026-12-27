@@ -1942,6 +1942,38 @@ class ThreadDelegationRuntime:
             if self._waiting_parents is not None:
                 self._waiting_parents.discard(parent_turn_id)
 
+    def settle_parent_turn(self, parent_turn_id) -> None:
+        """Drop a terminal parent's driver-generation entry (memory hygiene).
+
+        ``_parent_generation`` grows one entry per delegated parent; once the
+        Turn is terminal the entry is garbage unless a driver still holds the
+        parent (a failing driver compares its generation inside the
+        ``_terminalize_failed_parent`` windows, so its own registration must
+        keep the entry alive) or a successor just took over.  Command threads
+        settle through here after execution; background continuations settle
+        in their exit path.  Unknown or foreign turn ids are ignored.
+        """
+
+        try:
+            resolved = UUID(str(parent_turn_id))
+        except (TypeError, ValueError):
+            return
+        try:
+            turn = self._runtime.get_turn(resolved)
+        except AggregateNotFound:
+            terminal = True
+        except Exception:  # noqa: BLE001 - cleanup must never fail a command
+            return
+        else:
+            terminal = turn.is_terminal
+        if not terminal:
+            return
+        current = threading.current_thread()
+        with self._continuations_lock:
+            holder = self._parent_drivers.get(resolved)
+            if holder is None or holder is current:
+                self._parent_generation.pop(resolved, None)
+
     def _queued_children(self, wait) -> tuple[WaitEntry, ...]:
         """Entries whose child is not terminal and whose message is QUEUED."""
 
@@ -2293,6 +2325,7 @@ class ThreadDelegationRuntime:
                         # A terminal Turn must never keep a shared slot; a
                         # custom executor may return after settling the Turn.
                         self.scheduler.release_turn_slot(parent_turn_id)
+                        self.settle_parent_turn(parent_turn_id)
 
             thread = threading.Thread(
                 target=target,

@@ -15,11 +15,11 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentState
-from koawa_agent_v2.agents.messages import MessageStatus
-from koawa_agent_v2.agents.turn_wait import WAIT_ADVANCE
-from koawa_agent_v2.control.event_store import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentState
+from seccode.agents.messages import MessageStatus
+from seccode.agents.turn_wait import WAIT_ADVANCE
+from seccode.control.event_store import (
     EventMetadata,
     IdempotencyConflict,
     NewEvent,
@@ -28,13 +28,13 @@ from koawa_agent_v2.control.event_store import (
     StreamWrite,
     WrongExpectedVersion,
 )
-from koawa_agent_v2.control.models import TERMINAL_TURN_STATUSES, TurnStatus
-from koawa_agent_v2.control.run_effects import RunEffectIndex
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
-from koawa_agent_v2.runtime.delegation import ThreadDelegationRuntime
+from seccode.control.models import TERMINAL_TURN_STATUSES, TurnStatus
+from seccode.control.run_effects import RunEffectIndex
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
+from seccode.runtime.delegation import ThreadDelegationRuntime
 from tests.test_async_dispatch import MutableClock, RecordingTurnExecutor
 from tests.test_lane_f_wiring import _DelegatingModel, _config, _init_repo
 
@@ -54,7 +54,7 @@ def _interactive(app, commands):
 
 class Rework7DriverTakeoverTest(unittest.TestCase):
     def _fixture(self, *, max_in_flight: int = 2):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r7-race-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r7-race-")
         self.addCleanup(temporary.cleanup)
         store = SqliteEventStore(Path(temporary.name) / "db.sqlite3")
         clock = MutableClock(datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc))
@@ -365,7 +365,7 @@ class Rework7DriverTakeoverTest(unittest.TestCase):
 
 class Rework7FailedDriverChildCleanupTest(unittest.TestCase):
     def test_driver_exception_cancel_closes_wait_children(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r7-cleanup-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r7-cleanup-")
         self.addCleanup(temporary.cleanup)
         store = SqliteEventStore(Path(temporary.name) / "db.sqlite3")
         clock = MutableClock(datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc))
@@ -445,7 +445,7 @@ class Rework7FailedDriverChildCleanupTest(unittest.TestCase):
 
 class Rework7CliActiveTurnRaceTest(unittest.TestCase):
     def test_active_turn_settling_during_thread_load_is_shown_once(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r7-active-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r7-active-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -522,7 +522,7 @@ class Rework7CliActiveTurnRaceTest(unittest.TestCase):
 
 class Rework7OperatorTerminateFenceTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r7-op-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r7-op-")
         self.addCleanup(temporary.cleanup)
         self.store = SqliteEventStore(Path(temporary.name) / "db.sqlite3")
         self.runtime = ThreadRuntime(
@@ -651,7 +651,7 @@ class Rework7OperatorTerminateFenceTest(unittest.TestCase):
 
 class Rework7WaitingScanIsolationTest(unittest.TestCase):
     def test_one_parent_mark_failure_does_not_abort_release_scan(self):
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-r7-scan-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-r7-scan-")
         self.addCleanup(temporary.cleanup)
         store = SqliteEventStore(Path(temporary.name) / "db.sqlite3")
         clock = MutableClock(datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc))

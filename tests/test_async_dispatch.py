@@ -28,34 +28,34 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentError, AgentState
-from koawa_agent_v2.agents.messages import MessageKind, MessageStatus
-from koawa_agent_v2.agents.scheduler import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentError, AgentState
+from seccode.agents.messages import MessageKind, MessageStatus
+from seccode.agents.scheduler import (
     ChildTurnOutcome,
     ChildTurnRequest,
     child_turn_id,
 )
-from koawa_agent_v2.agents.turn_wait import (
+from seccode.agents.turn_wait import (
     WAIT_READY,
     WAIT_REGISTERED,
     WAIT_RESUMED,
 )
-from koawa_agent_v2.control.event_store import StreamId
-from koawa_agent_v2.control.models import (
+from seccode.control.event_store import StreamId
+from seccode.control.models import (
     TERMINAL_TURN_STATUSES,
     TURN_PAUSED,
     TurnStatus,
 )
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.model.protocol import ModelCallRef
-from koawa_agent_v2.runtime.delegation import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.model.protocol import ModelCallRef
+from seccode.runtime.delegation import (
     DelegationArguments,
     DelegationTool,
     ThreadDelegationRuntime,
 )
-from koawa_agent_v2.execution.loop import ToolExecutionContext
+from seccode.execution.loop import ToolExecutionContext
 
 
 class MutableClock:
@@ -158,7 +158,7 @@ class ParentDispatchExecutor:
 
 class AsyncDispatchTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-async-dispatch-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-async-dispatch-")
         self.addCleanup(temporary.cleanup)
         self.database = Path(temporary.name) / "async-dispatch.sqlite3"
         self.store = SqliteEventStore(self.database)
@@ -646,10 +646,10 @@ class AsyncDispatchTest(unittest.TestCase):
             _config,
             _init_repo,
         )
-        from koawa_agent_v2.control.models import TURN_RECOVERY_QUEUED
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.control.models import TURN_RECOVERY_QUEUED
+        from seccode.runtime.app import AppRuntime
 
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-async-prod-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-async-prod-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -675,7 +675,7 @@ class AsyncDispatchTest(unittest.TestCase):
 
         turn_events = execution.store.read_stream(
             __import__(
-                "koawa_agent_v2.control.event_store", fromlist=["StreamId"],
+                "seccode.control.event_store", fromlist=["StreamId"],
             ).StreamId("turn", parent_turn_id),
         )
         types = [event.event_type for event in turn_events]
@@ -724,10 +724,10 @@ class AsyncDispatchTest(unittest.TestCase):
 
     def test_coding_child_replay_restores_patch_and_tests_from_durable_result(self) -> None:
         from types import SimpleNamespace
-        from koawa_agent_v2.agents.scheduler import child_turn_id
-        from koawa_agent_v2.runtime.child_results import record_child_result
-        from koawa_agent_v2.runtime.child_workspace import ChildPatch
-        from koawa_agent_v2.runtime.delegation import (
+        from seccode.agents.scheduler import child_turn_id
+        from seccode.runtime.child_results import record_child_result
+        from seccode.runtime.child_workspace import ChildPatch
+        from seccode.runtime.delegation import (
             ChildResult,
             _dispatch_key_from_context,
         )
@@ -1030,9 +1030,9 @@ class AsyncDispatchTest(unittest.TestCase):
 
     def test_slot_refused_command_reports_explicit_deferred_state(self) -> None:
         from tests.test_lane_f_wiring import _DelegatingModel, _config, _init_repo
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.runtime.app import AppRuntime
 
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-async-slot-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-async-slot-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -1066,9 +1066,9 @@ class AsyncDispatchTest(unittest.TestCase):
             _config,
             _init_repo,
         )
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.runtime.app import AppRuntime
 
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-async-prod-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-async-prod-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()
@@ -1179,7 +1179,7 @@ class AsyncDispatchTest(unittest.TestCase):
 
     def test_restart_resumes_parent_without_command_closure(self) -> None:
         from tests.test_lane_f_wiring import _DelegatingModel
-        from koawa_agent_v2.runtime.app import AppRuntime
+        from seccode.runtime.app import AppRuntime
 
         app, model, config = self._delegating_app(max_in_flight_turns=2)
         _delegation, _slots, parent_turn_id, _ = self._park_production_parent(
@@ -1310,7 +1310,7 @@ class AsyncDispatchTest(unittest.TestCase):
         from io import StringIO
         from unittest.mock import patch
 
-        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+        from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
 
         app, _model, _config = self._delegating_app(max_in_flight_turns=2)
         execution = app._ensure_execution_plane()
@@ -1487,11 +1487,11 @@ class AsyncDispatchTest(unittest.TestCase):
         from io import StringIO
         from unittest.mock import patch
 
-        from koawa_agent_v2.runtime.app import AppRuntime
-        from koawa_agent_v2.runtime.cli import _ThinkingDisplay, _interactive_main
+        from seccode.runtime.app import AppRuntime
+        from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
         from tests.test_lane_f_wiring import _TextModel, _config, _init_repo
 
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-cli-deferred-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-cli-deferred-")
         self.addCleanup(temporary.cleanup)
         repo = Path(temporary.name) / "repo"
         repo.mkdir()

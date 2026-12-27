@@ -19,9 +19,9 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.disclosure import (
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.disclosure import (
     ContentClass,
     DEFAULT_DISCLOSURE_MODE,
     DisclosureContent,
@@ -37,28 +37,28 @@ from koawa_agent_v2.disclosure import (
     recorded_recipient,
     reuse_recorded_decision,
 )
-from koawa_agent_v2.retrieval.projection import (
+from seccode.retrieval.projection import (
     ResultProjectionStore,
     build_published_payload,
     build_test_fact_payload,
     lookup_projection,
     publish_test_fact,
 )
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.config import (
     RuntimeConfigError,
     load_runtime_config,
 )
-from koawa_agent_v2.runtime.session import (
+from seccode.runtime.session import (
     SessionHistory,
     SessionHistoryLimits,
     SessionTurn,
     SummaryRecord,
 )
-from koawa_agent_v2.runtime.turn_conclusion import (
+from seccode.runtime.turn_conclusion import (
     TurnConclusion,
     TurnConclusionStore,
 )
-from koawa_agent_v2.mode_names import WorkspaceMode
+from seccode.mode_names import WorkspaceMode
 
 
 def _write_config(root: Path, document: dict) -> Path:
@@ -554,7 +554,7 @@ class PersistedDisclosureModeTest(unittest.TestCase):
         )
 
     def test_turn_created_and_state_record_recipient(self) -> None:
-        from koawa_agent_v2.control.event_store import StreamId
+        from seccode.control.event_store import StreamId
 
         recipient = self._recipient()
         _thread, turn_id = self._terminal_turn(
@@ -1021,7 +1021,7 @@ class PersistedDisclosureModeTest(unittest.TestCase):
         thread, turn_id = self._terminal_turn(
             canary, disclosure_mode=DisclosureMode.FULL,
         )
-        from koawa_agent_v2.control.event_store import StreamId
+        from seccode.control.event_store import StreamId
 
         created = self.store.read_stream(StreamId("turn", turn_id))[0]
         self.assertEqual("full", created.payload["disclosure_mode"])

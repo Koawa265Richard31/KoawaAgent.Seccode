@@ -27,15 +27,15 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import UUID, uuid4
 
-from koawa_agent_v2.agents.control import AgentBudgetLimits, AgentControlPlane
-from koawa_agent_v2.agents.graph import AgentError, AgentGraph, ContextMode
-from koawa_agent_v2.agents.scheduler import ChildTurnRequest
-from koawa_agent_v2.control.models import TurnStatus
-from koawa_agent_v2.control.runtime import ThreadRuntime
-from koawa_agent_v2.control.sqlite_store import SqliteEventStore
-from koawa_agent_v2.editing.protocol import parse_patch_document
-from koawa_agent_v2.execution.loop import ToolExecutionContext
-from koawa_agent_v2.model.protocol import (
+from seccode.agents.control import AgentBudgetLimits, AgentControlPlane
+from seccode.agents.graph import AgentError, AgentGraph, ContextMode
+from seccode.agents.scheduler import ChildTurnRequest
+from seccode.control.models import TurnStatus
+from seccode.control.runtime import ThreadRuntime
+from seccode.control.sqlite_store import SqliteEventStore
+from seccode.editing.protocol import parse_patch_document
+from seccode.execution.loop import ToolExecutionContext
+from seccode.model.protocol import (
     AssistantTextItem,
     FinishReason,
     InstructionMessage,
@@ -52,14 +52,14 @@ from koawa_agent_v2.model.protocol import (
     TurnCompleted,
     TurnStarted,
 )
-from koawa_agent_v2.runtime.app import AppRuntime
-from koawa_agent_v2.runtime.child_workspace import (
+from seccode.runtime.app import AppRuntime
+from seccode.runtime.child_workspace import (
     ChildPatch,
     export_child_patch,
     open_child_workspace_from_commit,
     resolve_commit_ref,
 )
-from koawa_agent_v2.runtime.config import (
+from seccode.runtime.config import (
     PolicyConfig,
     ProviderConfig,
     RepositoryTrustMode,
@@ -68,7 +68,7 @@ from koawa_agent_v2.runtime.config import (
     SandboxRunner,
     TestProfileConfig,
 )
-from koawa_agent_v2.runtime.delegation import (
+from seccode.runtime.delegation import (
     CODING_TOOLS,
     MODE_PATCH,
     CodingChildRunner,
@@ -77,11 +77,11 @@ from koawa_agent_v2.runtime.delegation import (
     ThreadDelegationRuntime,
     TurnWorkerChildExecutor,
 )
-from koawa_agent_v2.runtime.delegation_wiring import (
+from seccode.runtime.delegation_wiring import (
     DelegationHolder,
     delegation_registrar,
 )
-from koawa_agent_v2.runtime.workspace_snapshots import WorkspaceSnapshotStore
+from seccode.runtime.workspace_snapshots import WorkspaceSnapshotStore
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -166,7 +166,7 @@ class _RecordingRegistry:
 
 class CommitRefResolutionTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-start-ref-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-start-ref-")
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name) / "repo"
         self.repo.mkdir()
@@ -212,7 +212,7 @@ class CommitRefResolutionTest(unittest.TestCase):
 
 class CommitWorkspaceTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-start-commit-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-start-commit-")
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.repo = self.base / "repo"
@@ -296,7 +296,7 @@ class CommitWorkspaceTest(unittest.TestCase):
 
 class SnapshotStoreTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-start-snap-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-start-snap-")
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.source = self.base / "source"
@@ -458,7 +458,7 @@ class SnapshotReferenceTest(unittest.TestCase):
     """被未终态子 Agent 引用的快照不能被回收/淘汰。"""
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-start-refs-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-start-refs-")
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.source = self.base / "source"
@@ -555,7 +555,7 @@ class SnapshotReferenceTest(unittest.TestCase):
 
 class SpawnedWorkspaceStartEventTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-start-event-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-start-event-")
         self.addCleanup(temporary.cleanup)
         self.db = Path(temporary.name) / "start.sqlite3"
         self.store = SqliteEventStore(self.db)
@@ -602,7 +602,7 @@ class SpawnedWorkspaceStartEventTest(unittest.TestCase):
         )
         events = SqliteEventStore(self.db).read_stream(
             __import__(
-                "koawa_agent_v2.control.event_store", fromlist=["StreamId"],
+                "seccode.control.event_store", fromlist=["StreamId"],
             ).StreamId("agent", child.agent_id),
         )
         spawned = [event for event in events if event.event_type == "agent.spawned.v2"]
@@ -619,7 +619,7 @@ class SpawnedWorkspaceStartEventTest(unittest.TestCase):
         reloaded = AgentGraph(SqliteEventStore(self.db)).load(child.agent_id)
         events = self.store.read_stream(
             __import__(
-                "koawa_agent_v2.control.event_store", fromlist=["StreamId"],
+                "seccode.control.event_store", fromlist=["StreamId"],
             ).StreamId("agent", child.agent_id),
         )
         spawned = [event for event in events if event.event_type == "agent.spawned.v2"]
@@ -654,7 +654,7 @@ def _stub_executor():
         last_final_text = "stub-done"
 
         def execute(self, request):
-            from koawa_agent_v2.agents.scheduler import ChildTurnOutcome
+            from seccode.agents.scheduler import ChildTurnOutcome
 
             return ChildTurnOutcome(status="completed", result="stub-done")
 
@@ -665,7 +665,7 @@ class DelegationStartValidationTest(unittest.TestCase):
     """起点在签发任何 Agent/事件之前完成校验;实际起点落进子 Agent 记录。"""
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-start-delegation-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-start-delegation-")
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.repo = self.base / "repo"
@@ -1167,7 +1167,7 @@ class CodingDelegationStartPathTest(unittest.TestCase):
         executable = shutil.which("git")
         if executable is None:
             raise unittest.SkipTest("git is not installed")
-        temporary = tempfile.TemporaryDirectory(prefix="koawa-start-path-")
+        temporary = tempfile.TemporaryDirectory(prefix="seccode-start-path-")
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.repo = self.base / "repo"
@@ -1245,7 +1245,7 @@ class CodingDelegationStartPathTest(unittest.TestCase):
         # 起点落到 spawn 事件里,重放一致。
         events = app.assembled.store.read_stream(
             __import__(
-                "koawa_agent_v2.control.event_store", fromlist=["StreamId"],
+                "seccode.control.event_store", fromlist=["StreamId"],
             ).StreamId("agent", child.agent_id),
         )
         spawned = next(

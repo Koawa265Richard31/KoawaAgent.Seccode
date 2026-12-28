@@ -6,6 +6,7 @@
 
 from .board import PlanBoard, PlanError, PlanItem, PlanLimits
 from .durable import PLAN_EVENT_TYPE, PlanDurableJournal
+from .session import ThreadPlanSession
 from .tools import (
     PlanToolRegistry,
     UpdatePlanArguments,
@@ -21,6 +22,7 @@ __all__ = [
     "PlanItem",
     "PlanLimits",
     "PlanToolRegistry",
+    "ThreadPlanSession",
     "UpdatePlanArguments",
     "plan_tool_spec",
     "register_plan_tool",

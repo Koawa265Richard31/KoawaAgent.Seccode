@@ -966,15 +966,41 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
     if project_note is not None:
         history.project_note = project_note
 
+    def _approval_label(item: dict) -> str:
+        """点名等待审批的工具；工具名优先取本回合事件流里的调用名。"""
+        call_id = item.get("call_id")
+        return calls.get(call_id) or call_id or str(item.get("request_id"))
+
+    def _track_approval_resume(result) -> None:
+        """Resolve 后续跑的 Turn 若不在已展示集合里，交给 show_resumed_turns。"""
+        resumed = result.payload.get("resume") if result.ok else None
+        raw = resumed.get("turn_id") if isinstance(resumed, dict) else None
+        if not raw:
+            return
+        try:
+            resolved_turn = _UUID(str(raw))
+        except (TypeError, ValueError):
+            return
+        if resolved_turn not in shown_turn_ids:
+            pending_turn_ids.add(resolved_turn)
+
     def drain_approvals() -> None:
         pending = app.pending_approvals().payload.get("pending_approvals", [])
         for item in pending:
-            answer = input(f"approve {item['request_id']}? [y/N] ").strip().lower()
+            answer = input(
+                f"approve {_approval_label(item)} "
+                f"({item['request_id']} v{item['version']})? [y/N] "
+            ).strip().lower()
             result = app.resolve_approval(
                 item["request_id"], answer in ("y", "yes"),
                 expected_version=item["version"],
             )
-            print(result.to_json())
+            if not result.ok:
+                # 批准/拒绝后的结果走 show_resumed_turns 的最终答复或实际
+                # 错误显示；命令本身失败时只报稳定错误码，不再倒 JSON。
+                print(f"  [approval failed: {result.code}]")
+                continue
+            _track_approval_resume(result)
 
     print(
         f"Seccode interactive session\n"
@@ -1072,7 +1098,11 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 print(f"  [resumed turn {turn_id}]")
                 print(("agent> " + final_text).rstrip())
             else:
-                print(f"  [resumed turn {turn_id}: {turn.status.value}]")
+                # #34: 续跑失败时显示实际错误，而不只是状态值。
+                detail = turn.status.value
+                if turn.error:
+                    detail += f": {turn.error}"
+                print(f"  [resumed turn {turn_id}: {detail}]")
             if turn_id not in history_turn_ids:
                 try:
                     history.append(
@@ -1192,9 +1222,16 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
             continue
         if text.startswith("/approve "):
             request_id, version = text[9:].strip().rsplit(maxsplit=1)
-            print(app.resolve_approval(
+            result = app.resolve_approval(
                 request_id, True, expected_version=int(version),
-            ).to_json())
+            )
+            # #34: 批准后不再倒 JSON；续跑结果由 show_resumed_turns 作为
+            # 最终答复或实际错误显示并计入会话历史。
+            if result.ok:
+                print(f"  [approved {request_id}]")
+            else:
+                print(f"  [approval failed: {result.code}]")
+            _track_approval_resume(result)
             continue
         if text.startswith("/deny "):
             request_id, version = text[6:].strip().rsplit(maxsplit=1)
@@ -1286,6 +1323,12 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                 + str(payload.get("reason") or "slot_unavailable")
                 + "]"
             )
+        elif payload.get("status") == "waiting_for_approval":
+            # #34: 等待审批不是未知结局；点名在等哪个工具的审批。
+            pending = app.pending_approvals().payload.get("pending_approvals", [])
+            labels = [_approval_label(item) for item in pending]
+            detail = ", ".join(labels) if labels else "unknown request"
+            print(f"  [waiting for approval: {detail}]")
         else:
             print(("agent> " + final_text).rstrip() if final_text else f"agent> [{outcome.code}] {payload.get('error')}")
         if thread_id is None and payload.get("thread_id"):

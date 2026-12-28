@@ -122,6 +122,55 @@ def _stream(
     )
 
 
+def _stream_items(
+    request: ModelRequest,
+    items: tuple,
+    finish: FinishReason,
+    response_id: str,
+) -> tuple[ModelStreamEvent, ...]:
+    """One completed response carrying several output items (text + calls)."""
+    events: list[ModelStreamEvent] = [
+        TurnStarted(_header(request, response_id, 0), request.model)
+    ]
+    sequence = 1
+    for item in items:
+        kind = (
+            OutputKind.TOOL_CALL
+            if isinstance(item, ToolCallItem)
+            else OutputKind.ASSISTANT_TEXT
+        )
+        if isinstance(item, ToolCallItem):
+            started = ItemStarted(
+                _header(request, response_id, sequence),
+                item.canonical_index,
+                item.item_id,
+                kind,
+                item.call_id,
+                item.name,
+            )
+        else:
+            started = ItemStarted(
+                _header(request, response_id, sequence),
+                item.canonical_index,
+                item.item_id,
+                kind,
+            )
+        events.append(started)
+        sequence += 1
+        events.append(ItemCompleted(_header(request, response_id, sequence), item))
+        sequence += 1
+    turn = ModelTurn(
+        request.model_turn_id,
+        request.provider,
+        request.model,
+        response_id,
+        items,
+        finish,
+    )
+    events.append(TurnCompleted(_header(request, response_id, sequence), turn))
+    return tuple(events)
+
+
 def _call(name: str, arguments: dict[str, object], call_id: str) -> ToolCallItem:
     return ToolCallItem(
         0,
@@ -130,6 +179,17 @@ def _call(name: str, arguments: dict[str, object], call_id: str) -> ToolCallItem
         name,
         json.dumps(arguments, ensure_ascii=False, separators=(",", ":")),
     )
+
+
+def _all_store_events(store) -> list:
+    events = []
+    cursor = 0
+    while True:
+        page = store.read_all(after_position=cursor, limit=500)
+        events.extend(page)
+        if len(page) < 500:
+            return events
+        cursor = page[-1].global_position
 
 
 class _ChatModel:
@@ -209,6 +269,63 @@ class _ApprovalModel:
             AssistantTextItem(0, "chat-text:a", "approved and done"),
             FinishReason.STOP,
             "a2",
+        )
+
+
+class _ApprovalProgressModel:
+    """#34: one response carries progress text AND the gated tool call.
+
+    Round 1 emits an AssistantTextItem next to the apply_patch call, so the
+    recorded model turn carries a non-empty final_text while the turn parks on
+    approval.  Round 2 answers after the approved tool executes.  Round 3
+    records whether the approved turn's answer rode the session history.
+    """
+
+    def __init__(self) -> None:
+        self.round = 0
+        self.saw_approved_answer = False
+
+    def stream(self, request: ModelRequest) -> tuple[ModelStreamEvent, ...]:
+        self.round += 1
+        if self.round == 1:
+            return _stream_items(
+                request,
+                (
+                    AssistantTextItem(
+                        0, "chat-text:p", "Let me apply a patch first."
+                    ),
+                    ToolCallItem(
+                        1,
+                        "item-patch",
+                        "patch",
+                        "apply_patch",
+                        json.dumps(
+                            {"patch_json": "{}"},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    ),
+                ),
+                FinishReason.TOOL_CALLS,
+                "p1",
+            )
+        if self.round == 2:
+            return _stream(
+                request,
+                AssistantTextItem(0, "chat-text:p2", "approved and done"),
+                FinishReason.STOP,
+                "p2",
+            )
+        self.saw_approved_answer = any(
+            isinstance(item, AssistantMessage)
+            and item.item.text == "approved and done"
+            for item in request.input_items
+        )
+        return _stream(
+            request,
+            AssistantTextItem(0, "chat-text:p3", "followup answer"),
+            FinishReason.STOP,
+            "p3",
         )
 
 
@@ -492,6 +609,73 @@ class InteractiveSessionTest(unittest.TestCase):
         resolved = app.resolve_approval(pending[0]["request_id"], True)
         self.assertTrue(resolved.ok, resolved.payload)
         self.assertEqual("completed", resolved.payload["resume"]["status"])
+
+    def test_approval_with_progress_text_resumes_to_completed(self) -> None:
+        """#34: 同一响应带进度文字与待审批调用,批准后过检查点验证并完成回合。"""
+        model = _ApprovalProgressModel()
+        app = AppRuntime(
+            _runtime_config(self.repo, patch_decision=Decision.ASK),
+            model_client=model,
+        )
+        outcome = app.chat(
+            "please change the code", history=SessionHistory(provider="test"),
+        )
+        self.assertEqual("waiting_for_approval", outcome.payload.get("status"))
+        pending = app.pending_approvals().payload["pending_approvals"]
+        self.assertTrue(pending)
+        resolved = app.resolve_approval(pending[0]["request_id"], True)
+        self.assertTrue(resolved.ok, resolved.payload)
+        resume = resolved.payload["resume"]
+        self.assertEqual("completed", resume["status"])
+        self.assertEqual("approved and done", resume["final_text"])
+        # 批准后的续跑恰好启动并执行该工具一次;修复前续跑在检查点验证处
+        # 失败,工具根本没有执行。(脚本补丁内容无效,结果按 failed 记账。)
+        events = _all_store_events(app.assembled.store)
+        prepared = [
+            event
+            for event in events
+            if event.event_type == "tool.execution-prepared.v1"
+        ]
+        executed = [
+            event
+            for event in events
+            if event.event_type
+            in ("tool.execution-succeeded.v1", "tool.execution-failed.v1")
+        ]
+        self.assertEqual(1, len(prepared))
+        self.assertEqual(1, len(executed))
+
+    def test_cli_approval_flow_names_tool_and_shows_final_answer(self) -> None:
+        """#34: CLI 等待审批时点名工具;批准后显示最终答复并计入会话历史。"""
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from seccode.runtime.cli import _ThinkingDisplay, _interactive_main
+
+        model = _ApprovalProgressModel()
+        app = AppRuntime(
+            _runtime_config(self.repo, patch_decision=Decision.ASK),
+            model_client=model,
+        )
+        output = StringIO()
+        commands = [
+            "please change the code",
+            "y",
+            "and then?",
+            "/exit",
+        ]
+        with patch("builtins.input", side_effect=commands), redirect_stdout(output):
+            exit_code = _interactive_main(app, thinking=_ThinkingDisplay())
+        text = output.getvalue()
+        self.assertEqual(0, exit_code)
+        # 等待审批时不再先打印通用 outcome,而是明确点名等待审批的工具。
+        self.assertNotIn("runtime_outcome_unknown", text)
+        self.assertIn("[waiting for approval: apply_patch]", text)
+        # 批准后的续跑结果作为最终答复显示。
+        self.assertIn("agent> approved and done", text)
+        # 该回合计入会话历史:下一轮请求的上下文携带这条最终答复。
+        self.assertTrue(model.saw_approved_answer)
 
     def test_stale_thread_version_is_rejected(self) -> None:
         app = AppRuntime(_runtime_config(self.repo), model_client=_ChatModel())

@@ -1084,6 +1084,45 @@ class DockerCommandRunner:
             fields=profile.release_fields, sensitive=profile.sensitive,
         )
 
+    def release_contract(self, profile_id: str):
+        """contracts.md §2: the profile's release contract instance.
+
+        Same contract surface as ``TrustedCommandRunner.release_contract``:
+        the container backend must hand ``run_test_profile`` the identical
+        per-profile contract so one ``TestProfileConfig`` yields the same
+        release-mode receipt on both runners.  Raises
+        ``CommandRunnerError("profile_version_required")`` when the fixed
+        identity (profile_version) is missing — the profile refuses to
+        execute rather than running under an unversioned contract.
+        """
+
+        from ..verification.release_contracts import (
+            ProfileContractError,
+            ProfileReleaseContract,
+            ReleaseMode,
+        )
+
+        profile = self._profiles.get(profile_id)
+        if profile is None:
+            return None
+        try:
+            return ProfileReleaseContract(
+                profile_id=profile.profile_id,
+                profile_version=profile.profile_version,
+                audience_policy_ref=profile.audience_policy_ref,
+                input_policy_ref=profile.input_policy_ref,
+                candidate_admission_ref=profile.candidate_admission_ref,
+                environment_ref=profile.environment_ref,
+                release_mode=ReleaseMode(profile.release_mode or "local_only"),
+                release_fields=profile.release_fields,
+                producer_rules=profile.producer_rules,
+                scratch_policy_ref=profile.scratch_policy_ref,
+                budget_policy_ref=profile.budget_policy_ref,
+                sensitive=profile.sensitive,
+            )
+        except ProfileContractError as error:
+            raise CommandRunnerError(error.code) from None
+
     @property
     def profile_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._profiles))

@@ -91,7 +91,10 @@ class Rework5CliParkedTurnTest(unittest.TestCase):
         )
         self.assertEqual(0, code)
         self.assertIn("[resumed turn", text)
-        self.assertIn(f"[resumed turn {parent_turn_id}: failed]", text)
+        self.assertIn(
+            f"[resumed turn {parent_turn_id}: failed: d2:verification_required]",
+            text,
+        )
         self.assertIn('"turns": 1', text)
         parent = execution2.runtime.get_turn(parent_turn_id)
         self.assertIn(parent.status, TERMINAL_TURN_STATUSES)

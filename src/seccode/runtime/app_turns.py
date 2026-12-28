@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from uuid import UUID
 
 from ..agents.scheduler import child_turn_id
@@ -29,6 +30,8 @@ from .config import RuntimeConfigError
 from .modes.model_context import test_profiles_instruction
 from .session import SessionHistory, SessionHistoryError
 from .truth import RuntimeTruthVerifier
+
+_logger = logging.getLogger(__name__)
 
 
 class TurnCommands:
@@ -56,6 +59,15 @@ class TurnCommands:
         if current.status is not TurnStatus.QUEUED:
             return
         execution = self._ensure_execution_plane()
+        # #25 补修:后台续跑同样在本进程执行工具,先按该回合所属线程绑定
+        # 计划会话(与 chat/resume 同一机制)。此入口没有命令结果 payload,
+        # 退化码按后台驱动的既有做法记 warning,不静默。
+        plan_error = self.bind_plan_session(current.thread_id)
+        if plan_error is not None:
+            _logger.warning(
+                "parent continuation plan session degraded: %s (turn %s)",
+                plan_error, resolved,
+            )
         result = execution.resume_parent_turn(
             current.turn_id, chat=self._is_chat_turn(current),
         )
@@ -173,16 +185,9 @@ class TurnCommands:
                 execution, build_worker, queued.turn_id, queued.version,
                 event_sink,
             )
-            outcome = self._truth_outcome(result)
-            if plan_error is not None:
-                outcome = CommandOutcome(
-                    outcome.ok, outcome.code,
-                    {
-                        **outcome.payload,
-                        "plan_session": {"ok": False, "code": plan_error},
-                    },
-                )
-            return outcome
+            return self._with_plan_session(
+                self._truth_outcome(result), plan_error,
+            )
         except _ActivationPendingError as exc:
             return _activation_pending_outcome(exc)
         except (
@@ -194,6 +199,28 @@ class TurnCommands:
             return _failure(exc)
         except ValueError:
             return CommandOutcome(False, "invalid_thread_id", {})
+
+    @staticmethod
+    def _with_plan_session(
+        outcome: CommandOutcome, plan_error: str | None,
+    ) -> CommandOutcome:
+        """计划绑定退化时把稳定码并进回合结果 payload(#25)。
+
+        chat 与 resume 的续跑结果共用同一形状:``plan_session`` 为
+        ``{"ok": False, "code": <稳定 PlanError 码>}``;绑定成功时 payload
+        原样返回,不注入占位键。
+        """
+
+        if plan_error is None:
+            return outcome
+        return CommandOutcome(
+            outcome.ok,
+            outcome.code,
+            {
+                **outcome.payload,
+                "plan_session": {"ok": False, "code": plan_error},
+            },
+        )
 
     def resume(
         self,
@@ -223,6 +250,10 @@ class TurnCommands:
             # #42: recover this thread's child Turns before resuming the
             # parent.  Planes without delegation (read_only) return empty.
             execution = self._ensure_execution_plane()
+            # #25 补修:续跑回合在本进程执行工具,首次工具执行前必须把计划
+            # 板接回该回合所属线程——从该线程 journal 恢复板面、写前钩子指向
+            # 该线程的流,与 chat 同一机制;退化码随续跑结果 payload 上报。
+            plan_error = self.bind_plan_session(current.thread_id)
             execution.recover_child_turns(current.thread_id)
             # Recovery may have resumed a PAUSED waiting-for-child parent
             # Turn; re-read it so the execute fence uses the current version.
@@ -232,15 +263,19 @@ class TurnCommands:
                     execution, resolved, current, event_sink,
                 )
                 if parked is not None:
-                    return parked
+                    return self._with_plan_session(parked, plan_error)
             if current.status is TurnStatus.RUNNING:
                 claimed = self._claim_stale(resolved)
                 result = self._execute(
                     claimed.turn.turn_id, claimed.turn.version, event_sink,
                 )
-                return self._truth_outcome(result)
+                return self._with_plan_session(
+                    self._truth_outcome(result), plan_error,
+                )
             result = self._execute(resolved, current.version, event_sink)
-            return self._truth_outcome(result)
+            return self._with_plan_session(
+                self._truth_outcome(result), plan_error,
+            )
         except _ActivationPendingError as exc:
             return _activation_pending_outcome(exc)
         except DeliveryRecoveryError as exc:

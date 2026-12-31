@@ -41,8 +41,11 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
     "范围（目录以 / 结尾，或完整的相对路径；留空 = 不限制），范围外的改动会让"
     "整份补丁被拒。\n"
     "task 写清要做什么、要什么形式的结论；tools 是允许它使用的工具子集，"
-    "留空表示该模式下的全部；scopes 必须是父权限的子集。start 可选指定子回合"
-    "副本的起点：commit 提交引用或本会话快照引用；省略保持当前父级工作目录。",
+    "留空表示该模式下的全部；scopes 留空即继承父级权限，要填时只能逐个写"
+    "父级已有的能力名——不认识的权限名会以 delegation_scope_invalid 拒绝，"
+    "回执里会列出合法取值；超出父级的真越权仍是 child_scope_escalation。"
+    "start 可选指定子回合副本的起点：commit 提交引用或本会话快照引用；"
+    "省略保持当前父级工作目录。",
     DelegationArguments,
     {
         "type": "object",
@@ -75,6 +78,14 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
                 "type": "array",
                 "items": {"type": "string", "minLength": 1, "maxLength": 128},
                 "maxItems": 16,
+                # 合法取值以运行时实际签发的权限为准,不在这里手写清单:
+                # 留空即继承;要填时只能点名父级已有的能力名,名字不存在时
+                # 以 delegation_scope_invalid 拒绝并在回执里列出合法取值(#75)。
+                "description": (
+                    "可选权限名列表。留空即继承父级权限；要填时只能是父级"
+                    "已有的能力名，不认识的权限名会被拒绝，回执里列出"
+                    "合法取值。"
+                ),
             },
             "start": {
                 "type": "string",

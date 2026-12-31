@@ -7,7 +7,8 @@
   ``provider.run(task, tool_allowlist)`` 形状(不执行工具的单发问答)。
 - ``TurnWorkerChildExecutor`` —— 子回合执行适配:交给真实 TurnWorker。
 - ``DelegationTool`` —— ``dispatch_child_task`` 内置工具;Runtime 固定发起
-  方身份投递 TASK,权限必须 ⊆ 父权限。
+  方身份投递 TASK,声明的权限必须是父权限的子集,不存在的权限名以独立的
+  ``delegation_scope_invalid`` 拒绝(#75)。
 - ``ThreadDelegationRuntime`` —— 线程级惰性装配:根 Agent 签发 + 调度器。
 
 子回合契约(#36)
@@ -635,7 +636,7 @@ class SingleShotChildProvider:
 
 @dataclass(frozen=True, slots=True)
 class DelegationArguments:
-    """派单参数:任务、路径和工具;权限由父 Agent 决定且必须 ⊆ 父权限。"""
+    """派单参数:任务、路径和工具;scopes 留空即继承,填写只能是父级已有能力名。"""
 
     task: str
     paths: tuple[str, ...] = ()
@@ -690,6 +691,20 @@ class DelegationWaiting(Exception):
     def __init__(self, wait_id=None) -> None:
         self.wait_id = None if wait_id is None else str(wait_id)
         super().__init__("delegation_waiting")
+
+
+class DelegationScopeInvalid(AgentError):
+    """派单声明的 scopes 点了不存在的权限名(#75)。
+
+    与真正的越权(``child_scope_escalation``:请求的是运行时确实签发的权限,
+    只是超出了父级)区分开:名字本身不在运行时实际可签发的权限词汇里,是
+    猜错的名字。``valid_scopes`` 是父级已有的权限名,工具回执原样列出,供
+    模型改成合法取值;错误正文与 :class:`AgentError` 一样只含错误码。
+    """
+
+    def __init__(self, valid_scopes: Sequence[str]) -> None:
+        self.valid_scopes = tuple(sorted(set(valid_scopes)))
+        super().__init__("delegation_scope_invalid")
 
 
 def _child_result_from_record(recorded) -> ChildResult:
@@ -1313,6 +1328,32 @@ class ThreadDelegationRuntime:
         root, root_run = self._root_for_thread(turn.thread_id)
         return root, root_run.run_id
 
+    def _require_dispatch_scopes(self, parent: AgentRecord, scopes) -> None:
+        """派单显式声明的 scopes 只能点名父级已有的能力名(#75)。
+
+        留空不检查(子 Agent 不带额外权限名,沿用既有语义)。子集直接放行;
+        越过父级的请求里,词汇之外的名字说明模型在猜权限名,以独立的
+        ``delegation_scope_invalid`` 拒绝(不签发任何子 Agent,回执列出父级
+        已有的权限名),词汇之内的真越权仍交给签发时的既有子集检查,报
+        ``child_scope_escalation``。权限词汇以运行时实际可签发的集合为准:
+        装配配置里的根主体权限,加上父级自己已持有的权限名;装配缺失时退回
+        父级已持有的权限名。不在说明文本里手写清单,避免过期。
+        """
+
+        requested = set(scopes)
+        if not requested or requested.issubset(set(parent.scopes)):
+            return
+        vocabulary = set(parent.scopes)
+        configured = getattr(
+            getattr(self._assembled, "config", None), "policy", None,
+        )
+        configured_scopes = getattr(configured, "principal_scopes", None)
+        if isinstance(configured_scopes, tuple):
+            vocabulary |= set(configured_scopes)
+        if requested.issubset(vocabulary):
+            return
+        raise DelegationScopeInvalid(valid_scopes=parent.scopes)
+
     def _dispatch_result(
         self, child: AgentRecord, message, workspace_start,
     ) -> dict[str, Any]:
@@ -1369,6 +1410,7 @@ class ThreadDelegationRuntime:
             )
         )
         root, root_run_id = self._dispatch_parent(turn)
+        self._require_dispatch_scopes(root, scopes)
         existing = None
         existing_child = None
         existing_message = None
@@ -1484,12 +1526,15 @@ class ThreadDelegationRuntime:
 
         参数先全部验完再签发任何东西:被拒的派单零写入。``tools`` 必须是该
         模式可委派工具的子集,落成子 Agent 的持久 ``tool_scope``;``task`` 超长
-        即拒绝。``mode="patch"`` 是编码子回合:``tools`` 留空时拿到读三个 +
-        apply_patch + run_test_profile,``paths`` 是允许改动的范围(留空 = 不限制)。
-        ``start`` 只在编码模式下有效:``commit:<ref>`` 从指定提交、
-        ``snapshot:<id>`` 从本会话快照建立副本;省略用派单那一刻父级工作目录。
-        实际用的起点(类型 + 标识)随 spawn 事件持久化。回执里的 ``tests`` 是
-        子回合在自己副本上的测试证据。
+        即拒绝。``scopes`` 留空即沿用父级的默认委派授权;要填时只能点名父级
+        已有的能力名——词汇之外的名字以 ``delegation_scope_invalid`` 拒绝
+        (回执列出父级已有的权限名),词汇之内的真越权仍是
+        ``child_scope_escalation``。``mode="patch"`` 是编码子回合:``tools`` 留空
+        时拿到读三个 + apply_patch + run_test_profile,``paths`` 是允许改动的
+        范围(留空 = 不限制)。``start`` 只在编码模式下有效:``commit:<ref>``
+        从指定提交、``snapshot:<id>`` 从本会话快照建立副本;省略用派单那一刻
+        父级工作目录。实际用的起点(类型 + 标识)随 spawn 事件持久化。回执里
+        的 ``tests`` 是子回合在自己副本上的测试证据。
         """
 
         receipt = self.dispatch_delegation(
@@ -3168,9 +3213,14 @@ class DelegationTool:
             else:
                 outcome = self._delegation.run_delegation(**options)
         except AgentError as error:
+            error_payload: dict[str, Any] = {"code": error.code}
+            # #75:名字不存在时回执列出父级已有的权限名,模型据此改成合法取值。
+            valid_scopes = getattr(error, "valid_scopes", None)
+            if valid_scopes is not None:
+                error_payload["valid_scopes"] = list(valid_scopes)
             return ToolExecutionResult(
                 json.dumps(
-                    {"error": {"code": error.code}},
+                    {"error": error_payload},
                     ensure_ascii=False, sort_keys=True,
                 ),
                 is_error=True,
@@ -3239,6 +3289,7 @@ __all__ = [
     "ChildResult",
     "CodingChildRunner",
     "DelegationArguments",
+    "DelegationScopeInvalid",
     "DelegationTool",
     "DelegationWaiting",
     "SingleShotChildProvider",

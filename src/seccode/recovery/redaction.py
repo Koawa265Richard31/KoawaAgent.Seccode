@@ -17,6 +17,9 @@ code":
   ``{"database_url": dsn}``) stay intact.
 - ``is_source_path`` owns the source extension whitelist shared with the
   file disclosure rule; everything not in it takes the strict policy.
+- ``_is_sensitive_key`` is the single whole-key decision (one vocabulary,
+  one boundary class) behind JSON key redaction and the strict text/file
+  key detection, so both surfaces decide a given key identically.
 """
 
 from __future__ import annotations
@@ -74,14 +77,25 @@ _SOURCE_SENSITIVE_WORDS = (
     r"|authorizations?"
     r"|aws_secret_access_key|pgpassword|mysql_pwd"
 )
-# JSON keys and strict text/file keys share one boundary character class:
-# underscore, hyphen and dot segments (``provider.api_key``,
-# ``api_key_v2.0``).
-_KEY_BOUNDARY = r"[._-]"
+# JSON keys and strict text/file keys share one boundary character class
+# and one whole-key decision: a sensitive word counts only as a complete
+# alphanumeric run inside the key, bounded by the key start/end or by any
+# non-alphanumeric character (``provider.api_key``, ``api_key_v2.0``,
+# ``secret_key/id``, ``my password``).  ``re.IGNORECASE`` also keeps
+# uppercase ASCII letters out of the negated class.
+_KEY_BOUNDARY = r"[^a-z0-9]"
 _SENSITIVE_KEY = re.compile(
     rf"(?:^|{_KEY_BOUNDARY})(?:{_SENSITIVE_WORDS})(?:$|{_KEY_BOUNDARY})",
     re.IGNORECASE,
 )
+
+
+def _is_sensitive_key(key: str) -> bool:
+    """The single whole-key decision shared by JSON and text/file rules."""
+
+    return _SENSITIVE_KEY.search(key) is not None
+
+
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _OPENAI_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 _KEY_SHAPE = re.compile(
@@ -98,13 +112,17 @@ _ASSIGNMENT = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)"
     r"\s*([:=])\s*([^\s,;]+)"
 )
-# Strict/non-source key body: the full key token around a sensitive segment,
-# using the same boundary characters as ``_SENSITIVE_KEY``.
-_KEY_PREFIX = r"[._-]*(?:[a-z0-9]+[._-]+)*"
-_KEY_SUFFIX = r"(?:[._-]+[a-z0-9]+)*[._-]*"
-_CREDENTIAL_KEY_BODY = (
-    rf"{_KEY_PREFIX}(?:{_SENSITIVE_WORDS}){_KEY_SUFFIX}"
-)
+# Inside a strict multi-word value only an explicit ``name=value`` boundary
+# ends the phrase.  A bare ``word:`` inside the phrase belongs to the value:
+# ``password: my pass user: db=1`` redacts the phrase up to ``db=1`` instead
+# of leaking the text after ``user:``.
+_NEXT_ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_.-]*=(?!=)"
+# Strict/non-source key candidate: the run of key characters before the
+# separator.  Whether the candidate is a credential key is decided by
+# ``_is_sensitive_key`` at match time, so text/file detection and JSON key
+# redaction cannot drift apart.
+_BARE_KEY_CANDIDATE = r"[^\s,;:=\"']+"
+_QUOTED_KEY_CANDIDATE = r"[^\"'\n\r]+?"
 # Source files keep identifiers untouched: a credential key only allows
 # underscore/hyphen boundary characters around the credential word, never
 # an ordinary English suffix (``token_count``, ``api_key_env``, ...).
@@ -146,10 +164,6 @@ _NUMERIC_LITERAL = (
     r"(?![A-Za-z0-9_])"
 )
 _TRIPLE_QUOTE_START = "(?:[rRuUbBfF]{1,2})?(?:\"\"\"|''')"
-_NEXT_ASSIGNMENT = (
-    rf"(?:[A-Za-z_][A-Za-z0-9_.-]*(?:=(?!=)|:(?!//))"
-    rf"|(?:{_SENSITIVE_WORDS})\s*(?:=(?!=)|:(?!//)))"
-)
 
 
 def _compile_strict_patterns(
@@ -166,11 +180,11 @@ def _compile_strict_patterns(
     phrase = rf"{word}(?:[ \t]+(?!{_NEXT_ASSIGNMENT}){word})*"
     value = rf"(?P<value>{_QUOTED_STRING}|\[REDACTED\]|{phrase})"
     quoted = re.compile(
-        rf"""(?ix)(?P<keyquote>["'])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+        rf"""(?ix)(?P<keyquote>["'])(?P<key>{_QUOTED_KEY_CANDIDATE})"""
         rf"""(?P=keyquote){_CREDENTIAL_SEP}{value}"""
     )
     bare = re.compile(
-        rf"""(?ix)(?<![a-z0-9_])(?P<key>{_CREDENTIAL_KEY_BODY})"""
+        rf"""(?ix)(?<![a-z0-9_])(?P<key>{_BARE_KEY_CANDIDATE})"""
         rf"""{_CREDENTIAL_SEP}{value}"""
     )
     return quoted, bare
@@ -379,6 +393,36 @@ def _replace_value(pattern: re.Pattern[str], text: str, *, strict: bool) -> str:
     return pattern.sub(replace, text)
 
 
+def _replace_key_checked_value(pattern: re.Pattern[str], text: str) -> str:
+    """Redact strict values whose whole key passes ``_is_sensitive_key``.
+
+    Unlike the source rule the key here is a free candidate (any run of key
+    characters before the separator), so a candidate whose key is not
+    sensitive (``note: hello``) is skipped without consuming its value: the
+    value of a later credential key on the same line is still found.
+    """
+
+    output: list[str] = []
+    position = 0
+    while True:
+        match = pattern.search(text, position)
+        if match is None:
+            output.append(text[position:])
+            return "".join(output)
+        if not _is_sensitive_key(match.group("key")):
+            output.append(text[position : match.end("key")])
+            position = match.end("key")
+            continue
+        value = match.group("value")
+        redacted = _redact_strict_value(value)
+        if redacted == value:
+            output.append(text[position : match.end("value")])
+            position = match.end("value")
+            continue
+        output.append(text[position : match.start("value")] + redacted)
+        position = match.end("value")
+
+
 def _replace_inline_pem(line: str) -> str:
     def replace(match: re.Match[str]) -> str:
         body = match.group("body")
@@ -432,8 +476,8 @@ def redact_strict_line(
         else (_QUOTED_CREDENTIAL, _BARE_CREDENTIAL)
     )
     redacted = _apply_token_shapes(line)
-    redacted = _replace_value(quoted, redacted, strict=True)
-    redacted = _replace_value(bare, redacted, strict=True)
+    redacted = _replace_key_checked_value(quoted, redacted)
+    redacted = _replace_key_checked_value(bare, redacted)
     return _replace_inline_pem(redacted)
 
 
@@ -485,10 +529,27 @@ def redact_multiline_literals(
                 offset += len(line)
                 starts.append(offset)
 
-            def replace(match: re.Match[str]) -> str:
+            output: list[str] = []
+            position = 0
+            while True:
+                match = pattern.search(text, position)
+                if match is None:
+                    output.append(text[position:])
+                    break
+                # Only the credential patterns carry free candidate keys;
+                # real-data keys are already encoded in their own pattern.
+                if (
+                    label == "secret"
+                    and not _is_sensitive_key(match.group("key"))
+                ):
+                    output.append(text[position : match.end("key")])
+                    position = match.end("key")
+                    continue
                 value = match.group("value")
                 if not _has_line_break(value):
-                    return match.group(0)
+                    output.append(text[position : match.end("value")])
+                    position = match.end("value")
+                    continue
                 start_line = _line_index(starts, match.start())
                 end_position = max(match.end("value") - 1, match.start())
                 end_line = _line_index(starts, end_position)
@@ -497,16 +558,14 @@ def redact_multiline_literals(
                         touched[line_number] = label
                 new_value = _redact_literal_value(value)
                 if new_value == value:
-                    return match.group(0)
-                value_start = match.start("value") - match.start()
-                whole = match.group(0)
-                return (
-                    whole[:value_start]
-                    + new_value
-                    + whole[value_start + len(value) :]
+                    output.append(text[position : match.end("value")])
+                    position = match.end("value")
+                    continue
+                output.append(
+                    text[position : match.start("value")] + new_value
                 )
-
-            content = pattern.sub(replace, text)
+                position = match.end("value")
+            content = "".join(output)
 
     credential_patterns = (
         (_SOURCE_QUOTED_CREDENTIAL, _SOURCE_BARE_CREDENTIAL)
@@ -570,7 +629,7 @@ def redact_text(value: str) -> str:
 def redact_json_value(value: Any, *, key: str | None = None) -> Any:
     """Recursively redact sensitive fields and strings from a JSON-compatible value."""
 
-    if key is not None and _SENSITIVE_KEY.search(key):
+    if key is not None and _is_sensitive_key(key):
         return REDACTED
     if isinstance(value, str):
         return redact_text(value)

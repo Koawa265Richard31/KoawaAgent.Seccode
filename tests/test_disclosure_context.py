@@ -2153,7 +2153,7 @@ class SourceIdentifierNotCredentialKeyTest(unittest.TestCase):
 
 
 class SharedKeySyntaxAlignmentTest(unittest.TestCase):
-    """Issue #56 follow-up: text/file and JSON share one key syntax."""
+    """Issues #56/#77: text/file and JSON share one key syntax."""
 
     def test_dotted_keys_agree_between_text_files_and_json(self) -> None:
         from seccode.recovery.redaction import (
@@ -2191,8 +2191,8 @@ class SharedKeySyntaxAlignmentTest(unittest.TestCase):
 
     def test_shared_vocabulary_variants_agree_across_rules(self) -> None:
         from seccode.recovery.redaction import (
-            _SENSITIVE_KEY,
             _SENSITIVE_WORDS,
+            _is_sensitive_key,
             redact_arguments_json,
             redact_text,
         )
@@ -2214,24 +2214,33 @@ class SharedKeySyntaxAlignmentTest(unittest.TestCase):
                 f"provider.{term}",
                 f"{term}.v2",
                 f"pre-{term}-post",
+                # Issue #77: junk that is not a ``[._-]`` segment around the
+                # credential word must decide identically on both surfaces.
+                f"{term}/id",
+                f"{term}@",
+                f"my {term}",
+                f"@{term}",
+                # Mid-token junk never forms a complete sensitive segment.
+                f"x{term}",
             ))
+        # Keys with no complete sensitive segment: both sides keep them.
+        variants.extend((
+            "keyboard", "passwordless", "tokenized", "secrecy",
+            "xpassword", "maxtokencount",
+        ))
         self.assertTrue(variants)
         for variant in variants:
             with self.subTest(variant=variant):
-                self.assertIsNotNone(_SENSITIVE_KEY.search(variant))
+                # One whole-key decision feeds every surface: each rule
+                # redacts exactly when the shared predicate says so.
+                expected = _is_sensitive_key(variant)
                 text_result = redact_text(f"{variant}=topsecret")
                 json_result = redact_arguments_json(
                     json.dumps({variant: "topsecret"}),
                 )
-                text_redacted = (
-                    "topsecret" not in text_result
-                    and "[REDACTED]" in text_result
-                )
-                json_redacted = (
-                    "topsecret" not in json_result
-                    and "[REDACTED]" in json_result
-                )
-                self.assertTrue(text_redacted)
+                text_redacted = "topsecret" not in text_result
+                json_redacted = "topsecret" not in json_result
+                self.assertEqual(expected, text_redacted)
                 self.assertEqual(text_redacted, json_redacted)
                 for mode in (
                     DisclosureMode.FULL, DisclosureMode.RESTRICTED,
@@ -2241,8 +2250,115 @@ class SharedKeySyntaxAlignmentTest(unittest.TestCase):
                         path="config/prod.ini",
                         content=f"{variant}: topsecret\n",
                     )
-                    self.assertNotIn("topsecret", file_result.content)
-                    self.assertIn("[REDACTED]", file_result.content)
+                    file_redacted = (
+                        "topsecret" not in file_result.content
+                    )
+                    self.assertEqual(text_redacted, file_redacted)
+
+
+class Issue77RedactionBoundaryTest(unittest.TestCase):
+    """Issue #77: one key boundary; colon phrases reach the next key=value."""
+
+    KEY_SAMPLES = (
+        ("secret_key/id=topsecret", "secret_key/id=[REDACTED]"),
+        ("secret_key@=topsecret", "secret_key@=[REDACTED]"),
+        ("secret.key/file=topsecret", "secret.key/file=[REDACTED]"),
+        ("my password=topsecret", "my password=[REDACTED]"),
+        ("@password=topsecret", "@password=[REDACTED]"),
+    )
+    COLON_SAMPLES = (
+        ("password: correct horse: battery", "password: [REDACTED]"),
+        ("password: my pass phrase: extra", "password: [REDACTED]"),
+        ("password: my pass user: db=1", "password: [REDACTED] db=1"),
+    )
+
+    def test_key_boundary_samples_redact_on_every_surface(self) -> None:
+        from seccode.recovery.redaction import (
+            redact_arguments_json,
+            redact_text,
+        )
+
+        for raw, expected in self.KEY_SAMPLES:
+            key = raw.split("=", 1)[0]
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, redact_text(raw))
+                self.assertEqual(
+                    json.dumps(
+                        {key: "[REDACTED]"},
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    redact_arguments_json(json.dumps({key: "topsecret"})),
+                )
+                for mode in (
+                    DisclosureMode.FULL, DisclosureMode.RESTRICTED,
+                ):
+                    with self.subTest(mode=mode.value):
+                        result = decide_file_disclosure(
+                            mode,
+                            path="config/app.ini",
+                            content=raw + "\n",
+                        )
+                        self.assertEqual(expected + "\n", result.content)
+
+    def test_colon_phrase_extends_over_inner_word_colon(self) -> None:
+        from seccode.recovery.redaction import redact_text
+
+        for raw, expected in self.COLON_SAMPLES:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, redact_text(raw))
+                for mode in (
+                    DisclosureMode.FULL, DisclosureMode.RESTRICTED,
+                ):
+                    with self.subTest(mode=mode.value):
+                        result = decide_file_disclosure(
+                            mode,
+                            path="deploy/settings.yaml",
+                            content=raw + "\n",
+                        )
+                        self.assertEqual(expected + "\n", result.content)
+
+    def test_redaction_is_idempotent_on_issue_samples(self) -> None:
+        from seccode.recovery.redaction import (
+            redact_arguments_json,
+            redact_text,
+        )
+
+        samples = [raw for raw, _ in self.KEY_SAMPLES]
+        samples += [raw for raw, _ in self.COLON_SAMPLES]
+        samples += (
+            "password: my pass phrase user=bob",
+            "password=abc token=xyz",
+            "created: 2026-01-02 12:30:00",
+            "see docs: https://example.com/api?q=1",
+        )
+        for raw in samples:
+            with self.subTest(raw=raw):
+                once = redact_text(raw)
+                self.assertEqual(once, redact_text(once))
+                once_json = redact_arguments_json(
+                    json.dumps({"note": raw}),
+                )
+                self.assertEqual(
+                    once_json, redact_arguments_json(once_json),
+                )
+
+    def test_ordinary_key_value_text_stays_untouched(self) -> None:
+        from seccode.recovery.redaction import redact_text
+
+        for raw in (
+            "created: 2026-01-02 12:30:00",
+            "see docs: https://example.com/api?q=1",
+            "retry: 3 times",
+            "server: listening on :8080",
+            "note: the keyboard shortcut is ctrl+s",
+            "timeout: int = 30",
+            "my password is hunter2",
+            "the secret_key/id file is large",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(raw, redact_text(raw))
 
 
 class PemBoundaryLineEndingTest(unittest.TestCase):

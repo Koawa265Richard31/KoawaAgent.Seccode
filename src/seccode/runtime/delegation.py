@@ -1132,7 +1132,11 @@ class ThreadDelegationRuntime:
         )
         if root is None:
             return ()
-        return self.recover_children(root.agent_id)
+        reports = self.recover_children(root.agent_id)
+        # 恢复入口即重启恢复点:上次进程遗留的活跃快照,凡是不再被未终态
+        # 子 Agent 引用的,这里连带回收;仍被引用的原样保留。
+        self._snapshots.reclaim_idle(str(thread_id))
+        return reports
 
     def _root_for_thread(self, thread_id):
         """F2:根 Agent 由会话签发(thread 绑定 + owner 匹配),每线程一次。"""
@@ -1220,6 +1224,25 @@ class ThreadDelegationRuntime:
         self.wait_for_continuations(timeout=10.0)
         self._snapshots.close()
 
+    def _settled_snapshot_replay(self, thread_id, idempotency_key) -> bool:
+        """是否为同键子 Agent 已存在的派单重放(#51);只读,不签发任何东西。"""
+
+        if idempotency_key is None:
+            return False
+        root = self._control.find_spawned(
+            parent_agent_id=None,
+            semantic_idempotency_key=_session_root_key(thread_id),
+        )
+        if root is None:
+            return False
+        return (
+            self._control.find_spawned(
+                parent_agent_id=root.agent_id,
+                semantic_idempotency_key=idempotency_key,
+            )
+            is not None
+        )
+
     def _prepare_dispatch(
         self,
         *,
@@ -1262,8 +1285,15 @@ class ThreadDelegationRuntime:
             if kind == "commit":
                 workspace_start = ("commit", resolve_commit_ref(root_path, reference))
             else:
-                record = self._snapshots.require(reference, owner=str(thread_id))
-                workspace_start = ("snapshot", record.snapshot_id)
+                if not self._settled_snapshot_replay(thread_id, idempotency_key):
+                    # 新派单才核对现况:越会话、缺失、已回收都以零写入拒绝。
+                    record = self._snapshots.require(reference, owner=str(thread_id))
+                    workspace_start = ("snapshot", record.snapshot_id)
+                else:
+                    # #51 的恢复重放:同键子 Agent 已存在,起点已随 spawn
+                    # 持久;子 Agent 落定后快照可能已按终态回收,重放只取
+                    # 回执,不再核对快照现况。
+                    workspace_start = ("snapshot", reference)
         elif coding:
             workspace_start = ("workspace", _workspace_identity_ref(root_path))
         # 没声明工具 = 该模式下的整个工具面(而不是"不限制")。
@@ -1408,9 +1438,28 @@ class ThreadDelegationRuntime:
                     raise AgentError("agent_spawn_idempotency_conflict")
         else:
             dispatch_key = f"delegate:{turn_id}:{self._counter + 1}"
+        if (
+            existing is None
+            and workspace_start is not None
+            and workspace_start[0] == "snapshot"
+        ):
+            # 新派单才登记引用:先于 spawn 落进本会话快照流,与回收同为精确
+            # 版本写入,并发时登记与回收必有一方冲突后重读,已回收的快照
+            # 不会派单,活跃的快照不会在 require 与 spawn 之间被回收删掉。
+            # 同键重放(子 Agent 已存在)不重复登记:起点事实已持久。
+            self._snapshots.acquire(
+                workspace_start[1],
+                owner=str(thread_id),
+                agent_id=self._control.child_id_for(
+                    parent_agent_id=root.agent_id,
+                    semantic_idempotency_key=dispatch_key,
+                ),
+            )
         if str(thread_id) not in self._recovered_threads:
-            # 首次拿到根后先恢复上次崩溃遗留的子回合事实,再开始新委派。
+            # 首次拿到根后先恢复上次崩溃遗留的子回合事实,再开始新委派;
+            # 同一次恢复里回收上次进程遗留、已无未终态引用者的活跃快照。
             self.recover_children(root.agent_id)
+            self._snapshots.reclaim_idle(str(thread_id))
             self._recovered_threads.add(str(thread_id))
         if existing is not None:
             child = self._control.graph.load(existing.agent_id)
@@ -2981,7 +3030,33 @@ class ThreadDelegationRuntime:
                     parent_turn_id, wait, resolved_child,
                 ):
                     resumed.append(parent_turn_id)
+        self._reclaim_settled_child_snapshot(resolved_child)
         return tuple(resumed)
+
+    def _reclaim_settled_child_snapshot(self, child_agent_id: UUID) -> None:
+        """子 Agent 落定后,它引用的快照再无未终态引用者就回收。
+
+        属主从 spawn 元数据里的会话线程取;解析不出属主、快照不指向本会话
+        或回收被拒(还有别的未终态引用者)都按"不动"处理,留给下一次恢复
+        或显式回收。回收失败不影响落定通知。
+        """
+
+        record = self._control.graph.load(child_agent_id)
+        if record is None:
+            return
+        start = record.workspace_start
+        if (
+            not isinstance(start, tuple) or len(start) != 2
+            or start[0] != "snapshot"
+        ):
+            return
+        try:
+            owner = self._session_thread_of_child(child_agent_id)
+            self._snapshots.reclaim_if_idle(start[1], owner=owner)
+        except AgentError as error:
+            _logger.warning(
+                "snapshot reclaim after settle failed: %s", error.code,
+            )
 
     def _notify_child_settled(self, child_agent_id: UUID) -> None:
         self.notify_child_settled(child_agent_id)

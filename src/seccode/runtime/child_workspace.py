@@ -192,6 +192,25 @@ def _safe_relative(name: str) -> PurePosixPath:
     return pure
 
 
+def _excluded_prefix(source: Path, exclude_under) -> tuple[str, ...] | None:
+    """排除目录相对 ``source`` 的路径前缀;不在 source 之内就无需排除。"""
+
+    if exclude_under is None:
+        return None
+    try:
+        excluded = Path(exclude_under).resolve()
+        return excluded.relative_to(source).parts
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _under_excluded(name: str, prefix: tuple[str, ...]) -> bool:
+    if not prefix:
+        # 排除目录就是 source 本身:没有任何文件可以进副本。
+        return True
+    return PurePosixPath(name).parts[:len(prefix)] == prefix
+
+
 def open_child_workspace(
     source_root,
     *,
@@ -200,8 +219,14 @@ def open_child_workspace(
     max_file_bytes: int = DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
     parent_dir=None,
     check_parent_conflicts: bool = True,
+    exclude_under=None,
 ) -> ChildWorkspace:
-    """给 ``source_root`` 拍一份快照。任何一步失败都不留下半份副本。"""
+    """给 ``source_root`` 拍一份快照。任何一步失败都不留下半份副本。
+
+    ``exclude_under`` 指明一个必须排除在副本之外的目录(如会话快照根):
+    它落在 ``source_root`` 内时,里面的文件不复制、不占文件数与字节预算,
+    快照目录才不会随着一次又一次捕获把已有快照连同复制进新快照。
+    """
 
     try:
         source = Path(source_root).resolve(strict=True)
@@ -212,6 +237,9 @@ def open_child_workspace(
     names = _git_listing(source)
     if names is None:
         names = _walk_listing(source, max_files)
+    excluded = _excluded_prefix(source, exclude_under)
+    if excluded is not None:
+        names = [name for name in names if not _under_excluded(name, excluded)]
     if len(names) > max_files:
         raise AgentError("delegation_workspace_too_large")
     root = Path(tempfile.mkdtemp(prefix="seccode-child-", dir=parent_dir))

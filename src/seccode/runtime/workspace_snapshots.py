@@ -3,15 +3,22 @@
 默认的编码子回合从派单那一刻父级工作目录拍副本;父级也可以先把当前目录
 (含未提交改动)捕获成本会话的快照,再在派单时引用它。快照内容用
 :func:`open_child_workspace` 的同一套列举/复制/清单机制落地,不另起一套
-文件快照格式。
+文件快照格式;捕获时排除快照根目录自己,``config.db`` 落在仓库目录内也
+不会把已有快照复制进新快照。
 
 快照属于捕获它的会话(线程);引用解析分三种不可用情形:不存在/已回收/
-不属于本会话。捕获与回收是状态变更,各写成一条带类型的事件(按会话线程
-一条流,带精确的期望流版本);生命周期状态(active/reclaimed)由事件流派生,
-磁盘上的 ``<id>.json`` 只保留不可变的身份与属主信息。回收只删快照目录,
-保留元数据身份,以便后续引用得到明确的"已回收"错误。快照根目录由装配层
-放在会话账本同目录,``close()`` 不删,重启后新 store 从事件与磁盘身份重新
-加载。
+不属于本会话。捕获、引用登记与回收都写成带类型的事件(按会话线程一条流,
+带精确的期望流版本):派单在 spawn 之前先登记引用,引用与回收同流竞争时
+必有一方版本冲突后重读——回收不可能删掉已登记且引用者未终态的快照,引用
+也不可能登记到已回收的快照上。生命周期状态(active/reclaimed)由事件流派
+生,磁盘上的 ``<id>.json`` 只保留不可变的身份与属主信息。回收只删快照目录,
+保留元数据身份,以便后续引用得到明确的"已回收"错误。「仍被引用」的判定读
+快照流里登记过的引用者,加上账本里带快照起点的 spawn 事件(进程内增量
+索引,替代逐候选全库扫描);引用者找不到记录或未到终态,一律按仍被引用
+处理(失败闭合)。子 Agent 全部终态后由落定回调回收,重启恢复时回收属主
+会话不再被引用的活跃快照。存储关闭后所有读写一律拒绝;快照根目录由装配
+层放在会话账本同目录,``close()`` 不删,重启后新 store 从事件与磁盘身份
+重新加载。
 """
 
 from __future__ import annotations
@@ -28,7 +35,13 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ..agents.graph import TERMINAL_AGENT_STATES, AgentError, AgentGraph
-from ..control.event_store import EventMetadata, NewEvent, StreamId, StreamWrite
+from ..control.event_store import (
+    EventMetadata,
+    NewEvent,
+    StreamId,
+    StreamWrite,
+    WrongExpectedVersion,
+)
 from .child_workspace import (
     DEFAULT_MAX_SNAPSHOT_BYTES,
     DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
@@ -38,13 +51,19 @@ from .child_workspace import (
 )
 
 _SNAPSHOT_ID = re.compile(r"[0-9a-f]{32}\Z")
+_AGENT_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",
+)
 _OWNER = re.compile(r"[0-9A-Za-z][0-9A-Za-z_.-]{0,127}\Z")
 _DEFAULT_MAX_PER_SESSION = 16
+#: 检查与精确版本写入冲突后的重读次数;竞争方每冲突一次都已有事件在前。
+_CAS_ATTEMPTS = 5
 
 #: 会话快照事件流类别与生命周期事件名。
 _SNAPSHOT_STREAM_CATEGORY = "workspace-snapshot"
 _CAPTURED_EVENT = "workspace.snapshot.captured.v1"
 _RECLAIMED_EVENT = "workspace.snapshot.reclaimed.v1"
+_REFERENCED_EVENT = "workspace.snapshot.referenced.v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,9 +77,9 @@ class SnapshotRecord:
 class WorkspaceSnapshotStore:
     """快照文件目录 + 不可变身份元数据 + 事件流派生的生命周期状态。
 
-    捕获与回收各追加一条事件到属主会话的快照事件流(``expected_version``
-    取当时流头,精确匹配);``active``/``reclaimed`` 只在重放事件流时决定,
-    磁盘元数据不承载可变状态。
+    捕获、引用登记与回收各追加一条事件到属主会话的快照事件流
+    (``expected_version`` 取当时流头,精确匹配);``active``/``reclaimed``
+    只在重放事件流时决定,磁盘元数据不承载可变状态。
     """
 
     def __init__(
@@ -86,14 +105,24 @@ class WorkspaceSnapshotStore:
         self._max_per_session = max_per_session
         self._lock = threading.RLock()
         self._closed = False
+        # 账本里带快照起点的 spawn 事件,按全局位点的进程内增量索引:
+        # 「仍被引用」不再逐候选重扫整个事件库。
+        self._spawn_index: dict[str, set[UUID]] = {}
+        self._spawn_unparsed: set[str] = set()
+        self._spawn_scan_position = 0
 
     @property
     def root(self) -> Path:
         return self._root
 
-    def _ensure_root(self) -> Path:
+    def _reject_closed(self) -> None:
+        """关闭后的存储对所有读写一律拒绝;磁盘内容留给重启后的新 store。"""
+
         if self._closed:
             raise AgentError("delegation_start_unavailable")
+
+    def _ensure_root(self) -> Path:
+        self._reject_closed()
         self._root.mkdir(parents=True, exist_ok=True)
         return self._root
 
@@ -105,6 +134,16 @@ class WorkspaceSnapshotStore:
         if not isinstance(snapshot_id, str) or _SNAPSHOT_ID.fullmatch(snapshot_id) is None:
             raise AgentError("delegation_start_invalid")
         return snapshot_id
+
+    @staticmethod
+    def _validate_agent(agent_id: object) -> UUID:
+        """引用登记的引用者必须是可解析的 agent id,否则按无效起点拒绝。"""
+
+        try:
+            resolved = UUID(str(agent_id))
+        except ValueError:
+            raise AgentError("delegation_start_invalid") from None
+        return resolved
 
     @staticmethod
     def _validate_owner(owner: object) -> str:
@@ -184,6 +223,10 @@ class WorkspaceSnapshotStore:
             )
         except AgentError:
             raise
+        except WrongExpectedVersion:
+            # 乐观锁冲突是命令协议的一部分:调用方重读后再决定,不折算成
+            # 统一的不可用错误。
+            raise
         except Exception:
             raise AgentError("delegation_start_unavailable") from None
 
@@ -249,9 +292,22 @@ class WorkspaceSnapshotStore:
                 previous = records.get(snapshot_id)
                 if previous is not None:
                     records[snapshot_id] = replace(previous, state="reclaimed")
+            elif event.event_type == _REFERENCED_EVENT:
+                # 引用登记是派单侧的事实,不改变快照记录;归属与身份在
+                # 读取时校验,存活判定按引用者去重(见 _registered_agents)。
+                self._referenced_agent_id(payload)
             else:
                 raise AgentError("delegation_start_unavailable")
         return records
+
+    @staticmethod
+    def _referenced_agent_id(payload: Mapping) -> UUID:
+        """引用事件里的引用者 id;形状不对按流损坏处理。"""
+
+        raw = payload.get("agent_id")
+        if not isinstance(raw, str) or _AGENT_ID.fullmatch(raw) is None:
+            raise AgentError("delegation_start_unavailable")
+        return UUID(raw)
 
     @staticmethod
     def _manifest_digest(manifest: dict[str, str]) -> str:
@@ -259,11 +315,23 @@ class WorkspaceSnapshotStore:
             json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
 
-    def _is_referenced(self, snapshot_id: str) -> bool:
-        """是否仍被未终态子 Agent 的持久起点引用。"""
+    def _registered_agents(self, snapshot_id: str, owner: str) -> set[UUID]:
+        """快照流里登记过的引用者(referenced 事件,按 agent 去重)。"""
 
-        graph = AgentGraph(self._event_store)
-        cursor = 0
+        agents: set[UUID] = set()
+        for event in self._owner_events(owner):
+            if event.event_type != _REFERENCED_EVENT:
+                continue
+            payload = event.payload
+            if payload.get("snapshot_id") != snapshot_id:
+                continue
+            agents.add(self._referenced_agent_id(payload))
+        return agents
+
+    def _advance_spawn_index(self) -> None:
+        """把带快照起点的 spawn 事件增量并入进程内索引;游标只前进。"""
+
+        cursor = self._spawn_scan_position
         while True:
             page = self._event_store.read_all(after_position=cursor, limit=500)
             for event in page:
@@ -273,22 +341,46 @@ class WorkspaceSnapshotStore:
                 if (
                     not isinstance(start, Mapping)
                     or start.get("kind") != "snapshot"
-                    or start.get("ref") != snapshot_id
                 ):
                     continue
-                raw_agent = event.payload.get("agent_id")
+                reference = start.get("ref")
+                if not isinstance(reference, str):
+                    continue
                 try:
-                    agent_id = UUID(raw_agent)
+                    agent_id = UUID(event.payload.get("agent_id"))
                 except (TypeError, ValueError):
-                    return True
-                record = graph.load(agent_id)
-                # 找不到记录的引用按仍被引用处理(失败闭合),宁可不回收。
-                if record is None or record.state not in TERMINAL_AGENT_STATES:
-                    return True
+                    # 解析不出引用者的起点按仍被引用处理(失败闭合)。
+                    self._spawn_unparsed.add(reference)
+                    continue
+                self._spawn_index.setdefault(reference, set()).add(agent_id)
             if page:
                 cursor = page[-1].global_position
             if len(page) < 500:
-                return False
+                break
+        self._spawn_scan_position = cursor
+
+    def _is_referenced(self, snapshot_id: str, *, owner: str) -> bool:
+        """是否仍被未终态子 Agent 的持久起点引用。
+
+        引用者来自两处:派单在 spawn 之前登记进快照流的事件(与回收同流、
+        精确版本写入),以及账本里带快照起点的 spawn 事件(进程内增量索引,
+        替代逐候选全库扫描)。引用者找不到记录或未到终态,一律按仍被引用
+        处理(失败闭合),宁可不回收。
+        """
+
+        with self._lock:
+            self._advance_spawn_index()
+            registered = self._registered_agents(snapshot_id, owner)
+            indexed = set(self._spawn_index.get(snapshot_id, ()))
+            fail_closed = snapshot_id in self._spawn_unparsed
+        if fail_closed:
+            return True
+        graph = AgentGraph(self._event_store)
+        for agent_id in registered | indexed:
+            record = graph.load(agent_id)
+            if record is None or record.state not in TERMINAL_AGENT_STATES:
+                return True
+        return False
 
     def capture(
         self,
@@ -303,8 +395,7 @@ class WorkspaceSnapshotStore:
 
         owner = self._validate_owner(owner)
         with self._lock:
-            if self._closed:
-                raise AgentError("delegation_start_unavailable")
+            self._reject_closed()
             _ = self._ensure_root()
             active = [
                 record
@@ -316,7 +407,7 @@ class WorkspaceSnapshotStore:
                 candidates = [
                     record
                     for record in active
-                    if not self._is_referenced(record.snapshot_id)
+                    if not self._is_referenced(record.snapshot_id, owner=owner)
                 ]
                 if len(candidates) < needed:
                     raise AgentError("delegation_start_snapshot_in_use")
@@ -340,6 +431,9 @@ class WorkspaceSnapshotStore:
                 max_file_bytes=max_file_bytes,
                 parent_dir=root,
                 check_parent_conflicts=False,
+                # 快照根落在被捕获目录内时(config.db 在仓库里)排除自己:
+                # 已有快照不进新快照,其他会话的内容也不进子回合副本。
+                exclude_under=self._root,
             )
             target = root / snapshot_id
             try:
@@ -387,6 +481,7 @@ class WorkspaceSnapshotStore:
 
         owner = self._validate_owner(owner)
         with self._lock:
+            self._reject_closed()
             return self._require_locked(self._validate_id(snapshot_id), owner=owner)
 
     def open(
@@ -407,6 +502,7 @@ class WorkspaceSnapshotStore:
 
         owner = self._validate_owner(owner)
         with self._lock:
+            self._reject_closed()
             record = self._require_locked(self._validate_id(snapshot_id), owner=owner)
             source = self._root / record.snapshot_id
             workspace = open_child_workspace(
@@ -426,21 +522,71 @@ class WorkspaceSnapshotStore:
             return workspace
 
     def _reclaim_locked(self, snapshot_id: str, *, owner: str, reason: str) -> None:
+        """回收决策与事件落库在同一临界区、同一条流上带精确版本完成。
+
+        「仍被引用」检查与 ``reclaimed`` 事件之间窗口里落进来的并发引用登记
+        会让本次写入版本冲突,重读后再决定;重试用尽仍不确定时按仍被引用
+        拒绝(失败闭合),绝不删一个可能正被使用的快照。
+        """
+
+        for _ in range(_CAS_ATTEMPTS):
+            records = self._records(owner)
+            record = records.get(snapshot_id)
+            if record is None:
+                raise AgentError("delegation_start_snapshot_missing")
+            if record.state == "reclaimed":
+                return
+            if self._is_referenced(snapshot_id, owner=owner):
+                raise AgentError("delegation_start_snapshot_in_use")
+            try:
+                self._append(
+                    owner,
+                    _RECLAIMED_EVENT,
+                    {"snapshot_id": snapshot_id, "owner": owner, "reason": reason},
+                    expected_version=self._stream_head(owner),
+                )
+            except WrongExpectedVersion:
+                continue
+            shutil.rmtree(self._root / snapshot_id, ignore_errors=True)
+            return
         records = self._records(owner)
         record = records.get(snapshot_id)
-        if record is None:
-            raise AgentError("delegation_start_snapshot_missing")
-        if record.state == "reclaimed":
+        if record is not None and record.state == "reclaimed":
             return
-        if self._is_referenced(snapshot_id):
+        raise AgentError("delegation_start_snapshot_in_use")
+
+    def acquire(self, snapshot_id: object, *, owner: str, agent_id) -> None:
+        """派单在 spawn 之前把引用登记进属主会话的快照流。
+
+        ``agent_id`` 是这次派单确定性派生的子 Agent id(spawn 之前即可算出);
+        引用登记与回收写在同一条快照流上,都带精确期望版本:并发时必有一方
+        冲突后重读——已回收的快照在这里得到明确的拒绝,活跃的快照不会在
+        require 与 spawn 之间被回收删掉。同一引用重复登记是幂等事实,存活
+        判定按引用者去重。
+        """
+
+        owner = self._validate_owner(owner)
+        validated = self._validate_id(snapshot_id)
+        resolved = self._validate_agent(agent_id)
+        with self._lock:
+            self._reject_closed()
+            for _ in range(_CAS_ATTEMPTS):
+                self._require_locked(validated, owner=owner)
+                try:
+                    self._append(
+                        owner,
+                        _REFERENCED_EVENT,
+                        {
+                            "snapshot_id": validated,
+                            "owner": owner,
+                            "agent_id": str(resolved),
+                        },
+                        expected_version=self._stream_head(owner),
+                    )
+                    return
+                except WrongExpectedVersion:
+                    continue
             raise AgentError("delegation_start_snapshot_in_use")
-        self._append(
-            owner,
-            _RECLAIMED_EVENT,
-            {"snapshot_id": snapshot_id, "owner": owner, "reason": reason},
-            expected_version=self._stream_head(owner),
-        )
-        shutil.rmtree(self._root / snapshot_id, ignore_errors=True)
 
     def reclaim(self, snapshot_id: object, *, owner: str) -> None:
         """回收快照:删掉快照目录、保留身份元数据;重复回收是空操作。
@@ -450,6 +596,7 @@ class WorkspaceSnapshotStore:
 
         owner = self._validate_owner(owner)
         with self._lock:
+            self._reject_closed()
             validated = self._validate_id(snapshot_id)
             records = self._records(owner)
             record = records.get(validated)
@@ -461,6 +608,53 @@ class WorkspaceSnapshotStore:
             if record.state == "reclaimed":
                 return
             self._reclaim_locked(validated, owner=owner, reason="explicit")
+
+    def reclaim_if_idle(self, snapshot_id: object, *, owner: str) -> bool:
+        """回收一条快照,仅当它不再被未终态子 Agent 引用;返回是否回收了。
+
+        引用它的子 Agent 全部进入终态后的落定回调走这里;快照不存在、已
+        回收或仍被引用都不算错误,原样返回 False。
+        """
+
+        owner = self._validate_owner(owner)
+        validated = self._validate_id(snapshot_id)
+        with self._lock:
+            self._reject_closed()
+            record = self._records(owner).get(validated)
+            if record is None or record.state != "active":
+                return False
+            try:
+                self._reclaim_locked(validated, owner=owner, reason="settled")
+            except AgentError as error:
+                if error.code != "delegation_start_snapshot_in_use":
+                    raise
+                return False
+            return True
+
+    def reclaim_idle(self, owner: str) -> tuple[str, ...]:
+        """回收属主会话里所有不再被引用的活跃快照,返回回收的快照 id。
+
+        重启恢复入口调用:上次进程遗留的活跃快照,凡是不再被未终态子 Agent
+        引用的,这次恢复连带回收;仍被引用的原样保留。
+        """
+
+        owner = self._validate_owner(owner)
+        with self._lock:
+            self._reject_closed()
+            reclaimed: list[str] = []
+            for record in self._records(owner).values():
+                if record.state != "active":
+                    continue
+                try:
+                    self._reclaim_locked(
+                        record.snapshot_id, owner=owner, reason="idle",
+                    )
+                except AgentError as error:
+                    if error.code != "delegation_start_snapshot_in_use":
+                        raise
+                    continue
+                reclaimed.append(record.snapshot_id)
+            return tuple(reclaimed)
 
     def close(self) -> None:
         """标记存储关闭;磁盘上的快照与元数据保留,供重启后重新加载。"""

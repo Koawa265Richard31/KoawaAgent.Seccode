@@ -7,9 +7,11 @@ Loop 只接收已经完成并通过 ``ModelStreamAssembler`` 校验的 ModelTurn
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from threading import Event
+from time import sleep
 from typing import Callable, Iterable, Protocol, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -30,14 +32,17 @@ from ..model.protocol import (
     BlockedItem,
     FinishReason,
     InstructionMessage,
+    ItemCompleted,
     ModelCallRef,
     ModelContextItem,
     ModelError,
     ModelRequest,
     ModelStreamEvent,
+    ModelStreamFailure,
     ModelTurn,
     PublicReasoningSummaryItem,
     ReasoningSummaryEcho,
+    StreamFailureKind,
     ToolCallEcho,
     ToolCallItem,
     ToolDefinition,
@@ -248,6 +253,14 @@ _UNCONFIGURED_HARD_CHARS = 2_000_000
 # Schema-default reserve when no MemoryConfig and no output cap exist.
 _UNCONFIGURED_RESERVE_CHARS = 8_000
 
+# #76: retryable stream interruption (HTTP 200 EOF without ``[DONE]``) may be
+# retried a fixed number of times with a short flat backoff — but only while
+# the failed response was never consumed (no ItemCompleted was published, no
+# tool executed, no model/tool fact persisted for this round).  Retry resends
+# the SAME ModelRequest; it never replays tool calls.
+_STREAM_RETRY_LIMIT = 2
+_STREAM_RETRY_BACKOFF_SECONDS = 0.5
+
 
 class AgentLoop:
     """完整验证模型回合后，确定性执行工具或返回最终答案。"""
@@ -261,6 +274,7 @@ class AgentLoop:
         claim_gate: bool = False,
         limits: AgentLoopLimits | None = None,
         stream_limits: StreamLimits | None = None,
+        stream_retry_backoff_seconds: float = _STREAM_RETRY_BACKOFF_SECONDS,
         trace_sink: TraceSink | None = None,
         trace_store: object | None = None,
         correlation_id: object | None = None,
@@ -334,6 +348,16 @@ class AgentLoop:
         self._last_snapshot = None
         self._limits = limits or AgentLoopLimits()
         self._stream_limits = stream_limits or StreamLimits()
+        if (
+            not isinstance(stream_retry_backoff_seconds, (int, float))
+            or isinstance(stream_retry_backoff_seconds, bool)
+            or not math.isfinite(float(stream_retry_backoff_seconds))
+            or stream_retry_backoff_seconds < 0
+        ):
+            raise ValueError(
+                "stream_retry_backoff_seconds must be a non-negative finite number"
+            )
+        self._stream_retry_backoff_seconds = float(stream_retry_backoff_seconds)
         if trace_sink is not None and trace_store is not None:
             raise ValueError("use only one of trace_sink or trace_store")
         if trace_sink is not None and not callable(getattr(trace_sink, "emit", None)):
@@ -1086,7 +1110,47 @@ class AgentLoop:
         event_sink: ModelEventSink | None,
         ownership_guard: OwnershipGuard | None,
     ) -> ModelTurn:
-        """完整消费 Provider iterable；wire progress 处同时检查取消与 ownership。"""
+        """完整消费 Provider iterable；wire progress 处同时检查取消与 ownership。
+
+        #76: retryable 的流中断（如 HTTP 200 在 EOF 处缺 ``[DONE]``）做次数
+        固定、短退避的自动重试。重试只重发同一个模型请求：此边界之前本轮没有
+        执行任何工具、也没有落任何 model/tool 事实（两者都发生在完整校验的
+        ModelTurn 之后），已持久化的动作不会被重复。响应里已经出现过
+        ItemCompleted 即视为已被消费，不再重试；CANCELLED 类失败也不重试。
+        """
+        attempt = 0
+        while True:
+            outcome = self._read_turn(request, cancellation, event_sink, ownership_guard)
+            if isinstance(outcome, ModelTurn):
+                return outcome
+            failure, consumed = outcome
+            if (
+                consumed
+                or not failure.retryable
+                or failure.kind is StreamFailureKind.CANCELLED
+            ):
+                raise failure
+            attempt += 1
+            if attempt > _STREAM_RETRY_LIMIT:
+                raise failure
+            # 每次重试都有可见记录；trace 只写诊断事实，不改变回合事实。
+            self._trace(
+                "model",
+                "round_retry",
+                {"attempt": attempt, "result_code": failure.code},
+            )
+            if self._stream_retry_backoff_seconds > 0:
+                sleep(self._stream_retry_backoff_seconds)
+
+    def _read_turn(
+        self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+        event_sink: ModelEventSink | None,
+        ownership_guard: OwnershipGuard | None,
+    ) -> ModelTurn | tuple[ModelStreamFailure, bool]:
+        """一次模型流尝试；retryable 失败以 ``(failure, consumed)`` 返回，
+        其中 ``consumed`` 表示这条响应已有 ItemCompleted 对外可见。"""
         assembler = ModelStreamAssembler(self._stream_limits)
 
         def check_progress() -> None:
@@ -1094,6 +1158,7 @@ class AgentLoop:
             if ownership_guard is not None:
                 ownership_guard()
 
+        consumed = False
         try:
             controlled_stream = getattr(self._client, "stream_controlled", None)
             events = (
@@ -1104,6 +1169,8 @@ class AgentLoop:
             for event in events:
                 check_progress()
                 assembler.accept(event)
+                if isinstance(event, ItemCompleted):
+                    consumed = True
                 if event_sink is not None:
                     try:
                         event_sink(event)
@@ -1113,6 +1180,9 @@ class AgentLoop:
             return assembler.finish()
         except (AgentLoopError, AgentLoopCancelled):
             raise
+        except ModelStreamFailure as exc:
+            check_progress()
+            return (exc, consumed)
         except ModelError:
             check_progress()
             raise

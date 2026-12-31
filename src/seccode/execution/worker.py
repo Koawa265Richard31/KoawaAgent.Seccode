@@ -239,18 +239,22 @@ class TurnWorkerResult:
     """D1 终态和可选 D2 进程内结果的组合。
 
     ``deferred`` 表示共享名额在启动前拒绝了本次执行(零写入、Turn 仍为
-    QUEUED),调用方不得把它当作已结束的结果。
+    QUEUED),调用方不得把它当作已结束的结果。``final_reply_failed`` 表示
+    失败发生在模型请求阶段、且执行面已有持久化的工具动作(#76):回合主体
+    已完成、最终回复未生成,与真正的执行失败用不同的稳定状态码上报。
     """
 
     turn: TurnState
     loop_result: AgentLoopResult | None
     deferred: bool = False
+    final_reply_failed: bool = False
 
     def __repr__(self) -> str:
         return (
             f"TurnWorkerResult(turn_id={self.turn.turn_id}, "
             f"status={self.turn.status.value!r}, "
             f"deferred={self.deferred!r}, "
+            f"final_reply_failed={self.final_reply_failed!r}, "
             f"loop_result_present={self.loop_result is not None})"
         )
 
@@ -762,7 +766,10 @@ class TurnWorker:
                 run_id=running.current_run_id,
                 command_id=_command_id(resolved_execution_id, "fail-stream"),
             )
-            finish_durable(); return TurnWorkerResult(failed, None)
+            finish_durable()
+            return TurnWorkerResult(
+                failed, None, final_reply_failed=_body_done(recorder),
+            )
         except (AgentLoopError, ModelError) as exc:
             failed = self._runtime.fail_turn(
                 running.turn_id,
@@ -771,7 +778,16 @@ class TurnWorker:
                 run_id=running.current_run_id,
                 command_id=_command_id(resolved_execution_id, "fail"),
             )
-            finish_durable(); return TurnWorkerResult(failed, None)
+            finish_durable()
+            return TurnWorkerResult(
+                failed,
+                None,
+                # 模型请求阶段的失败才算「回复未生成」;Loop 纪律错误
+                # (unknown_tool_requested 等)是执行失败,不进这个标记。
+                final_reply_failed=(
+                    isinstance(exc, ModelError) and _body_done(recorder)
+                ),
+            )
         except CheckpointError as exc:
             # Audit F21: compaction fact failures raised CheckpointError,
             # which escaped fail_turn and left the Turn RUNNING forever -
@@ -862,6 +878,16 @@ def _command_id(execution_id: UUID, slot: str) -> UUID:
         NAMESPACE_URL,
         f"seccode:{execution_id}:turn-worker:{slot}",
     )
+
+
+def _body_done(recorder) -> bool:
+    """#76: 执行面已有持久化工具动作 → 回合主体已完成。
+
+    只看 durable 事实(recorder.tool_count):失败发生在模型请求阶段、且工具
+    动作已落库时,最终回复没生成,与真正的执行失败用不同状态码上报。没有
+    checkpoint 面的直连 Run 没有 durable 工具事实,永远不进这个标记。
+    """
+    return recorder is not None and recorder.tool_count > 0
 
 
 def _as_uuid(value: UUID | str, name: str) -> UUID:

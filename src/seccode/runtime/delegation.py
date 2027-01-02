@@ -65,6 +65,26 @@ RESULT 都到齐才置位 ready。名额释放时按进程内维护的等待父�
 这些子任务,子任务结束后沿既有路径恢复父回合;恢复前先确认存在执行者,恢复
 后的父回合交给独立后台线程(或调度器执行通道)跑完,不在释放名额的线程上同步
 执行。恢复路径同样按这份持久集合补齐确认与恢复,绝不重复执行子任务。
+
+模型面的并行派单与整集等待(#72)
+-------------------------------
+上面这套等待集合原本只有运行时 API 可达:生产工具 ``dispatch_child_task``
+每次派单后立刻以单条目集合进入等待,模型无法在一次等待前派出多个子任务。
+现在派单工具带 ``wait`` 参数(默认 ``true`` 保持原语义):``wait=false``
+入队后立即返回回执,不登记等待集合;模型把要并行的子任务都派出后调用无参
+的 ``wait_child_tasks`` 一次性等待。选择参数而不是独立派单工具,是为了不在
+模型面复制一整份派单参数;整集等待是不同的动作,做成独立工具。
+
+``wait_child_tasks`` 由运行时按持久事实发现等待对象,不取模型清单:已登记
+的集合条目原样保留(跨唤醒保持同一个汇总集合),再并入父级 Agent 名下未收场
+的子任务,以及已收场但结果还没被任何等待集合认领过的子任务(派单后、首次
+等待前就收场的子任务结果因此不丢)。没有未决子任务时立即返回明确回执
+(``complete=true``、``pending=0``),绝不进入永久等待;有未决子任务时写入/
+扩展等待集合并抛出 DelegationWaiting,父回合随后持久 PAUSED 并释放执行名额。
+等待中每条结果到达都唤醒父回合:重放的同一次调用按注册水位(``registered_position``)
+投递新收场的结果(``complete=false`` 还剩 ``pending`` 个未决),集合内全部
+收场才 ``complete=true``;已投递过的结果不重复投递。编码子回合的补丁与测试
+证据随等待回执一起交回,多个写子 Agent 的并行(#53)在工具面上不被堵死。
 """
 
 from __future__ import annotations
@@ -656,6 +676,9 @@ class DelegationArguments:
     mode: str = MODE_RESEARCH
     #: 可选起点:``commit:<ref>`` / ``snapshot:<id>``;空串 = 父级当前目录。
     start: str = ""
+    #: 默认入队后等到这个子任务收场才返回;``false`` 立即返回入队回执,
+    #: 由 ``wait_child_tasks`` 一次性等待全部未决子任务(#72)。
+    wait: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -2945,16 +2968,23 @@ class ThreadDelegationRuntime:
         wait = self.waits.load_latest(resolved_parent)
         if wait is None:
             return []
-        child_ids = {entry.child_agent_id for entry in wait.entries}
+        return self._ordered_child_results(
+            wait.parent_agent_id,
+            {entry.child_agent_id for entry in wait.entries},
+        )
+
+    def _ordered_child_results(
+        self, parent_agent_id: UUID, child_ids: set[UUID],
+    ) -> list[dict[str, Any]]:
+        """Ordered result documents for the given children's RESULT messages."""
+
         messages = [
             message
-            for message in self._control.mailbox.load(wait.parent_agent_id)
+            for message in self._control.mailbox.load(parent_agent_id)
             if message.kind is MessageKind.RESULT
             and message.from_agent_id in child_ids
         ]
-        times = persisted_message_times(
-            self._control.event_store, wait.parent_agent_id,
-        )
+        times = persisted_message_times(self._control.event_store, parent_agent_id)
         ordered = sorted(
             messages,
             key=lambda message: (
@@ -3019,6 +3049,223 @@ class ThreadDelegationRuntime:
         document["complete"] = self._wait_complete(wait)
         document["results"] = self.ordered_child_results(resolved_parent)
         return document
+
+    # ------------------------------------------------------------------
+    # #72 model-face parallel dispatch and whole-set wait
+    # ------------------------------------------------------------------
+
+    def wait_child_tasks(self, *, turn_id) -> dict[str, Any]:
+        """模型面的整集等待(#72):等本 Agent 全部未决子任务收场。
+
+        无参数:等待对象由运行时按持久事实发现(已登记的集合条目 + 父级
+        Agent 名下未收场的子任务 + 已收场但结果还没被任何等待集合认领过的
+        子任务),并成同一个持久等待集合。没有未决子任务时立即返回明确回执
+        (``complete=true``、``pending=0``),绝不进入永久等待;有未决子任务
+        时写入/扩展等待集合并抛出 :class:`DelegationWaiting`,父回合随后
+        持久 PAUSED 并释放执行名额。等待中被唤醒的重放按注册水位
+        (``registered_position``)投递新收场的结果:单条结果到达即唤醒并
+        交回它(``complete=false``,``pending`` 是仍未决的个数),集合内全部
+        收场才 ``complete=true``;已投递过的结果不重复投递。编码子回合的
+        补丁与测试证据随回执一起交回。
+        """
+
+        try:
+            resolved_parent = UUID(str(turn_id))
+        except (TypeError, ValueError):
+            raise AgentError("delegation_wait_invalid") from None
+        try:
+            turn = self._runtime.get_turn(resolved_parent)
+        except AggregateNotFound:
+            raise AgentError("delegation_wait_turn_missing") from None
+        if self._is_delegated_turn(turn):
+            raise AgentError("delegation_nested_unsupported")
+        parent = self._wait_parent_agent(turn)
+        latest = self.waits.load_latest(resolved_parent)
+        watermark = None if latest is None else latest.registered_position
+        entries = self._waitable_entries(parent, latest)
+        if not entries:
+            return {
+                "complete": True,
+                "pending": 0,
+                "results": [],
+                "note": _WAIT_NOTHING_OUTSTANDING_NOTE,
+            }
+        self.begin_child_wait(
+            parent_turn_id=resolved_parent,
+            # 派单回执的键名口径:begin_child_wait 读 ``message_id``。
+            dispatches=[
+                {
+                    "child_agent_id": str(entry.child_agent_id),
+                    "message_id": str(entry.child_message_id),
+                }
+                for entry in entries
+            ],
+        )
+        fresh = self.waits.load_latest(resolved_parent)
+        ordered = self._ordered_child_results(
+            fresh.parent_agent_id,
+            {entry.child_agent_id for entry in fresh.entries},
+        )
+        arrived = self._results_registered_after(ordered, fresh.parent_agent_id, watermark)
+        pending = self._outstanding_child_count(fresh.entries)
+        results = [
+            self._wait_receipt_result(item) for item in arrived
+        ]
+        if self._wait_complete(fresh):
+            return {
+                "complete": True,
+                "pending": 0,
+                "results": results,
+                "note": self._wait_note(_WAIT_COMPLETE_NOTE, results),
+            }
+        if arrived:
+            # 单条结果到达即唤醒:重放的同一次调用先把新收场的结果交回
+            # (complete=false),其余未决子任务由模型再次调用本工具继续等待。
+            return {
+                "complete": False,
+                "pending": pending,
+                "results": results,
+                "note": self._wait_note(
+                    _WAIT_PENDING_NOTE.format(pending=pending), results,
+                ),
+            }
+        # 还没有可交回的新结果:持久等待集合已写好/扩展,让父回合进入等待。
+        raise DelegationWaiting(wait_id=fresh.wait_id)
+
+    @staticmethod
+    def _wait_note(note: str, results: list[dict[str, Any]]) -> str:
+        """回执带了编码补丁时,附一句与单个派单回执一致的落盘说明。"""
+
+        if any("patch_json" in item for item in results):
+            return note + _WAIT_PATCH_HANDOVER_NOTE
+        return note
+
+    def _wait_parent_agent(self, turn):
+        """等待发现的持久父级 Agent;从未签发过根时返回 None(只读)。
+
+        与派单不同,等待不允许有副作用:会话回合按会话根键只查找、不签发。
+        """
+
+        bound = self._bound_agent_for_turn(turn)
+        if bound is not None:
+            return bound
+        return self._control.find_spawned(
+            parent_agent_id=None,
+            semantic_idempotency_key=_session_root_key(str(turn.thread_id)),
+        )
+
+    def _waitable_entries(self, parent, latest) -> tuple[WaitEntry, ...]:
+        """本次 ``wait_child_tasks`` 要汇总的条目集合。
+
+        已登记的集合条目原样保留(跨唤醒保持同一个汇总集合);再并入父级
+        Agent 名下发现的子任务:未收场的一律并入;已收场但结果还没被任何
+        等待集合认领过的(waiter 反向索引为空)也并入。父级不存在时只剩
+        已登记条目(通常为空,调用方据此给出"没有未决子任务"的回执)。
+        """
+
+        entries: list[WaitEntry] = []
+        seen: set[UUID] = set()
+        if latest is not None:
+            for entry in latest.entries:
+                entries.append(entry)
+                seen.add(entry.child_agent_id)
+        if parent is None:
+            return tuple(entries)
+        for child in self._control.graph.children(parent.agent_id):
+            if child.agent_id in seen:
+                continue
+            entry = self._child_task_entry(child)
+            if entry is None:
+                continue
+            if child.state not in TERMINAL_AGENT_STATES or (
+                result_ready(self._control, parent.agent_id, child.agent_id)
+                and not self.waits.waiters_for_child(child.agent_id)
+            ):
+                entries.append(entry)
+                seen.add(child.agent_id)
+        return tuple(entries)
+
+    def _child_task_entry(self, child) -> WaitEntry | None:
+        """子 Agent 邮箱里派单 TASK 消息对应的等待条目;没有则不并入集合。"""
+
+        try:
+            messages = self._control.mailbox.load(child.agent_id)
+        except Exception:  # noqa: BLE001 - 发现不到消息就不等这个子任务
+            return None
+        for message in messages:
+            if message.kind is MessageKind.TASK:
+                return WaitEntry(child.agent_id, message.message_id)
+        return None
+
+    def _results_registered_after(
+        self, ordered: list[dict[str, Any]], parent_agent_id: UUID,
+        watermark: int | None,
+    ) -> list[dict[str, Any]]:
+        """投递水位之上的结果:上次登记之后才入箱的才交给模型(不重复投递)。"""
+
+        if watermark is None:
+            return list(ordered)
+        positions = persisted_message_positions(
+            self._control.event_store, parent_agent_id,
+        )
+        return [
+            item
+            for item in ordered
+            if positions.get(UUID(str(item["message_id"]))) is not None
+            and positions[UUID(str(item["message_id"]))] > watermark
+        ]
+
+    def _outstanding_child_count(self, entries) -> int:
+        """集合里仍未收场的子任务个数(回执的 ``pending`` 字段)。"""
+
+        pending = 0
+        for entry in entries:
+            child = self._control.graph.load(entry.child_agent_id)
+            if child is not None and child.state not in TERMINAL_AGENT_STATES:
+                pending += 1
+        return pending
+
+    def _wait_receipt_result(self, item: dict[str, Any]) -> dict[str, Any]:
+        """等待回执里给模型看的一条子任务结果。
+
+        邮箱摘要之外,再按持久交付结果补全:编码子回合的补丁与测试证据、
+        失败码,优先取账本里记录的那份(与 ``_finish_delegation`` 同一口径),
+        没有记录就保持邮箱摘要。
+        """
+
+        receipt: dict[str, Any] = {
+            "child_agent_id": item["child_agent_id"],
+            "message_id": item["message_id"],
+            "child_state": item["child_state"],
+            "result": item["result"],
+            "error_code": item["error_code"],
+            "delivered_at": item["delivered_at"],
+        }
+        try:
+            recorded = self._durable_result(
+                UUID(str(item["child_agent_id"])),
+                UUID(str(item["message_id"])),
+            )
+        except (TypeError, ValueError):
+            recorded = None
+        if recorded is None:
+            return receipt
+        if recorded.final_text:
+            receipt["result"] = recorded.final_text
+        if recorded.error_code and not receipt["error_code"]:
+            receipt["error_code"] = recorded.error_code
+        patch = recorded.patch
+        if patch is not None:
+            receipt["changed_files"] = list(patch.changed_files)
+            if patch.patch_json:
+                receipt["patch_json"] = patch.patch_json
+                receipt["patch_sha256"] = patch.patch_sha256
+                receipt["preview"] = patch.preview
+            if patch.conflicts:
+                receipt["conflicts"] = list(patch.conflicts)
+        if recorded.tests is not None:
+            receipt["tests"] = recorded.tests.to_document()
+        return receipt
 
     def notify_child_settled(self, child_agent_id) -> tuple[UUID, ...]:
         """Notify waiting parents after a child reaches a final state.
@@ -3124,7 +3371,11 @@ _OUTCOME_NOTES: Final[dict[str, str]] = {
         "result 是它的结论,供本 Agent 继续任务使用。"
     ),
     "failed": "子回合失败,没有可用结论;error_code 是失败原因。是否换个做法重派由本 Agent 决定。",
-    "queued": "子任务已入队,尚未执行;message_id 是用于跟踪的消息引用。",
+    "queued": (
+        "子任务已入队,尚未等待它;message_id 是用于跟踪的消息引用。"
+        "要并行的子任务都派完(同样 wait=false)后,调用 wait_child_tasks "
+        "一次性等待全部未决子任务并收取结果。"
+    ),
     "running": "子回合仍在运行,尚无结论。",
     "waiting": "子回合仍在等待,尚无结论。",
     "approval": "子回合在等人工审批,尚无结论。",
@@ -3171,6 +3422,27 @@ _PATCH_STARTED_HANDOVER_NOTE: Final[str] = (
     " 这份补丁以你指定的起点({kind}:{ref})为基线生成,不按你当前工作目录"
     "核对冲突;只有当前候选与起点一致时才能原样落盘,否则请结合 git_diff "
     "判断后放弃、调整或基于当前候选重新派单。"
+)
+
+#: ``wait_child_tasks`` 回执说明(#72),按等待集合的状态区分。
+_WAIT_COMPLETE_NOTE: Final[str] = (
+    "等待集合内全部子任务都已收场;results 是这次等待新收场的结果,"
+    "按持久化投递时间排序,child_agent_id 对应派单回执。"
+)
+_WAIT_PENDING_NOTE: Final[str] = (
+    "已收场的子任务结果如上;还有 {pending} 个未决子任务在运行。继续调用 "
+    "wait_child_tasks 等待其余子任务;等待期间仍可用 dispatch_child_task 的 "
+    "wait=false 派新的子任务,它们会并入同一个等待集合。"
+)
+_WAIT_NOTHING_OUTSTANDING_NOTE: Final[str] = (
+    "当前没有未决的子任务,本次没有等待。results 为空表示还没有派出的"
+    "子任务,或它们都已收场并交回过结果。"
+)
+#: 编码子回合的补丁随等待回执交回时,附一句与单个派单回执一致的落盘说明。
+_WAIT_PATCH_HANDOVER_NOTE: Final[str] = (
+    "补丁已在干净样本上试放验证:把 patch_json 原样作为 patch_json 参数调用 "
+    "apply_patch 即可落盘(审批与档位门照旧);tests 只说明子回合自己那一版"
+    "副本,落盘后规定测试仍由本 Agent 在真实目录上跑。"
 )
 
 
@@ -3241,7 +3513,11 @@ class DelegationTool:
             waiting_runner = getattr(
                 self._delegation, "run_delegation_waiting", None,
             )
-            if (
+            if not getattr(arguments, "wait", True):
+                # #72:入队后立即返回回执,不进入等待;整集等待交给
+                # ``wait_child_tasks``。重放同一次调用按幂等键复用回执。
+                outcome = self._delegation.dispatch_delegation(**options)
+            elif (
                 dispatch_key is not None
                 and getattr(context, "execution_id", None) is not None
                 and callable(waiting_runner)
@@ -3268,6 +3544,10 @@ class DelegationTool:
             "child_state": state,
             "result": outcome["result"],
         }
+        if not getattr(arguments, "wait", True):
+            # 不等待的回执带消息引用:note 里指名用它跟踪,整集等待交给
+            # wait_child_tasks。
+            payload["message_id"] = outcome["message_id"]
         if outcome.get("start") is not None:
             payload["start"] = outcome["start"]
         patch = outcome.get("patch")

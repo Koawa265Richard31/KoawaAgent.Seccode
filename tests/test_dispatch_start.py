@@ -891,7 +891,12 @@ class DelegationStartValidationTest(unittest.TestCase):
         registry = _RecordingRegistry()
         delegation_registrar(holder)(registry)
         self.assertEqual(
-            {"dispatch_child_task", "capture_workspace_snapshot"},
+            {
+                "dispatch_child_task",
+                "capture_workspace_snapshot",
+                # #72 整集等待由同一 registrar 注册,与派单入口并列。
+                "wait_child_tasks",
+            },
             set(registry.entries),
         )
         holder.attach(self.delegation)

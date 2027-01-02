@@ -132,6 +132,10 @@ READ_TOOL_NAMES = (
     # Lane F: 委派入口由父回合调用。它只签发受限子 Agent 并排队 TASK，
     # 子权限必须 ⊆ 父权限；不直接改写工作区，故按 READ_ONLY 授权/恢复。
     "dispatch_child_task",
+    # #72 整集等待:按持久等待集合推进父回合的暂停/恢复并交回已收场子任务
+    # 结果(等待集合本身走 #51 的类型化事件);不直接改写工作区,与派单入口
+    # 同一类授权。
+    "wait_child_tasks",
     # 起点快照捕获:只读父级工作目录生成会话快照,不改真实目录;与派单入口
     # 同一类只签发/准备受限子回合资源的入口。
     "capture_workspace_snapshot",
@@ -156,6 +160,9 @@ _USER_TRUST_BUILTIN_TOOL_IDS = (
     # Lane F: user_trust 也接委派；子 Agent 的工作区准备仍由档位会话 gate
     # 约束，工具面必须显式列入，否则会被 tool_surface_gate 拒绝。
     "dispatch_child_task",
+    # #72 整集等待与派单入口同一类:按持久等待集合推进父回合暂停/恢复,
+    # 不改写工作区。
+    "wait_child_tasks",
     "capture_workspace_snapshot",
 )
 
@@ -1258,6 +1265,8 @@ _WORKSPACE_WRITE_ALWAYS_TOOLS = frozenset(
         # 委派入口与检索元数据同类：只签发受限子 Agent，子权限必须
         # ⊆ 父权限，工具面仍受本任务 grant 约束，不直接改写工作区。
         "dispatch_child_task",
+        # #72 整集等待:只按持久等待集合暂停/恢复父回合,不改写工作区。
+        "wait_child_tasks",
         "capture_workspace_snapshot",
     }
 )

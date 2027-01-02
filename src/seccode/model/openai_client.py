@@ -96,12 +96,12 @@ class OpenAICompatibleClientError(ModelError):
 
     ``retryable`` 透传 ``_AdapterFault`` 的可重试分类（#76）：identity 建立
     前就命中的可重试流中断（如响应体一开始就被截断、EOF 处缺 ``[DONE]``）
-    不丢标记，上层才能按 retryable 做有界重试。
+    不丢标记；Agent Loop 在这条响应还没有任何输出对外可见时，按协议层
+    ``ModelError.retryable`` 做次数固定、短退避的有界重试。
     """
 
     def __init__(self, code: str, *, retryable: bool = False) -> None:
-        super().__init__(code)
-        self.retryable = retryable
+        super().__init__(code, retryable=retryable)
 
 
 class _AdapterFault(Exception):

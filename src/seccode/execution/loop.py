@@ -11,7 +11,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from threading import Event
-from time import sleep
+from time import monotonic
 from typing import Callable, Iterable, Protocol, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -260,6 +260,9 @@ _UNCONFIGURED_RESERVE_CHARS = 8_000
 # the SAME ModelRequest; it never replays tool calls.
 _STREAM_RETRY_LIMIT = 2
 _STREAM_RETRY_BACKOFF_SECONDS = 0.5
+
+#: 退避不是裸 sleep：按这个粒度轮询取消与 ownership，被叫停立即上抛。
+_RETRY_BACKOFF_POLL_SECONDS = 0.05
 
 
 class AgentLoop:
@@ -1117,6 +1120,9 @@ class AgentLoop:
         执行任何工具、也没有落任何 model/tool 事实（两者都发生在完整校验的
         ModelTurn 之后），已持久化的动作不会被重复。响应里已经出现过
         ItemCompleted 即视为已被消费，不再重试；CANCELLED 类失败也不重试。
+        两种形态的 retryable 失败都覆盖：已建立 identity 的 typed
+        ModelStreamFailure，以及 identity 建立前以普通 ModelError 冒出的
+        适配器错误（协议层 ``ModelError.retryable``）。
         """
         attempt = 0
         while True:
@@ -1124,10 +1130,11 @@ class AgentLoop:
             if isinstance(outcome, ModelTurn):
                 return outcome
             failure, consumed = outcome
+            if consumed or not failure.retryable:
+                raise failure
             if (
-                consumed
-                or not failure.retryable
-                or failure.kind is StreamFailureKind.CANCELLED
+                isinstance(failure, ModelStreamFailure)
+                and failure.kind is StreamFailureKind.CANCELLED
             ):
                 raise failure
             attempt += 1
@@ -1140,7 +1147,24 @@ class AgentLoop:
                 {"attempt": attempt, "result_code": failure.code},
             )
             if self._stream_retry_backoff_seconds > 0:
-                sleep(self._stream_retry_backoff_seconds)
+                self._retry_backoff(cancellation, ownership_guard)
+
+    def _retry_backoff(
+        self,
+        cancellation: CancellationToken,
+        ownership_guard: OwnershipGuard | None,
+    ) -> None:
+        """#76: 重试退避等待；不是裸 sleep——按固定粒度轮询取消与
+        ownership，被叫停立即上抛，不把退避时间花在已失效的回合上。"""
+        deadline = monotonic() + self._stream_retry_backoff_seconds
+        while True:
+            cancellation.raise_if_cancelled()
+            if ownership_guard is not None:
+                ownership_guard()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return
+            Event().wait(min(remaining, _RETRY_BACKOFF_POLL_SECONDS))
 
     def _read_turn(
         self,
@@ -1148,7 +1172,7 @@ class AgentLoop:
         cancellation: CancellationToken,
         event_sink: ModelEventSink | None,
         ownership_guard: OwnershipGuard | None,
-    ) -> ModelTurn | tuple[ModelStreamFailure, bool]:
+    ) -> ModelTurn | tuple[ModelError, bool]:
         """一次模型流尝试；retryable 失败以 ``(failure, consumed)`` 返回，
         其中 ``consumed`` 表示这条响应已有 ItemCompleted 对外可见。"""
         assembler = ModelStreamAssembler(self._stream_limits)
@@ -1183,9 +1207,15 @@ class AgentLoop:
         except ModelStreamFailure as exc:
             check_progress()
             return (exc, consumed)
-        except ModelError:
+        except ModelError as exc:
+            # #76: response identity 建立前命中的可重试流中断（同是
+            # openai.missing_done / stream_interrupted，还没有 StreamHeader
+            # 可发布 typed terminal）以普通 ModelError 冒出；retryable 标记
+            # 在协议层 ``ModelError.retryable`` 上，同样交给重试边界裁决。
             check_progress()
-            raise
+            if not exc.retryable:
+                raise
+            return (exc, consumed)
         except Exception:
             # 先重查 trusted control；若仍持有 Run，才把 Provider 原错归类并脱敏。
             check_progress()

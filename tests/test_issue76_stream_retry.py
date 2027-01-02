@@ -7,6 +7,10 @@
 3. 不可重试的流错误不重试；
 4. Loop 纪律失败（如空 final）即使主体已完成也不进回复失败标记。
 
+审查返工补充：response identity 建立前的 retryable 流中断（适配器以普通
+``ModelError(retryable=True)`` 冒出，无 typed terminal）同样进入重试边界，
+并有端到端用例覆盖；重试退避期间持续检查取消与 ownership，不再是裸 sleep。
+
 重试边界的安全性：失败发生在模型请求阶段，此时本轮没有任何工具执行、没有
 落任何 model/tool 事实（两者都在完整校验的 ModelTurn 之后），重试只重发同
 一个模型请求；响应里出现过 ItemCompleted 即视为已消费，不再重试。
@@ -14,6 +18,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from collections.abc import Iterable
 from contextlib import redirect_stdout
@@ -27,7 +32,13 @@ from seccode.control.event_store import StreamId
 from seccode.control.models import TurnStatus
 from seccode.control.runtime import ThreadRuntime
 from seccode.control.sqlite_store import SqliteEventStore
-from seccode.execution.loop import AgentLoop, _STREAM_RETRY_LIMIT
+from seccode.execution.loop import (
+    AgentLoop,
+    AgentLoopCancelled,
+    AgentLoopError,
+    CancellationToken,
+    _STREAM_RETRY_LIMIT,
+)
 from seccode.execution.worker import TurnWorker
 from seccode.ledger import READ_ONLY_PROFILE, LedgerExecutor, ToolLedgerStore
 from seccode.model.openai_client import (
@@ -186,6 +197,58 @@ class LoopStreamRetryTest(unittest.TestCase):
         self.assertEqual(1, retries[0].fields["attempt"])
         self.assertEqual("openai.missing_done", retries[0].fields["result_code"])
 
+    def test_retryable_adapter_error_before_identity_is_retried(self):
+        """identity 建立前的 retryable 适配器错误也要重试（审查返工 #76）。
+
+        与 openai_client 对「零内容即被截断的流」的真实产出一致：以普通
+        OpenAICompatibleClientError(retryable=True) 冒出，没有 typed
+        terminal；它与 typed 流失败同码、同标记，重试边界必须同样覆盖。
+        """
+        sink = _RecordingTraceSink()
+        client = ScriptedClient(
+            _tool_script(
+                (("call-read", "read_file", '{"path":"README.md"}'),),
+                "response-tools",
+            ),
+            OpenAICompatibleClientError("openai.missing_done", retryable=True),
+            _final_script("修改完成，测试通过", "response-final"),
+        )
+        executor = RecordingToolExecutor(
+            ToolExecutionResult("README content"),
+            definitions=(READ_FILE,),
+        )
+
+        result = self._run(client, executor, trace_sink=sink)
+
+        self.assertEqual("修改完成，测试通过", result.final_text)
+        self.assertEqual(2, result.model_rounds)
+        self.assertEqual(1, result.tool_calls)
+        self.assertEqual(
+            ["read_file"], [call.name for call, _ in executor.calls],
+        )
+        # 同一支流被原样重发了一次：共 3 次模型请求。
+        self.assertEqual(3, len(client.requests))
+        self.assertEqual(0, client.remaining_scripts)
+        retries = [probe for probe in sink.probes if probe.kind == "round_retry"]
+        self.assertEqual(1, len(retries))
+        self.assertEqual("openai.missing_done", retries[0].fields["result_code"])
+
+    def test_non_retryable_adapter_error_is_not_retried(self):
+        """identity 前的不可重试适配器错误原样失败，不重发模型请求。"""
+        client = ScriptedClient(
+            OpenAICompatibleClientError("openai.http_error"),
+            _final_script("不应到达", "response-never"),
+        )
+        executor = RecordingToolExecutor(definitions=(READ_FILE,))
+
+        with self.assertRaises(OpenAICompatibleClientError) as raised:
+            self._run(client, executor)
+
+        self.assertEqual("openai.http_error", raised.exception.code)
+        self.assertFalse(raised.exception.retryable)
+        self.assertEqual(1, len(client.requests))
+        self.assertEqual([], executor.calls)
+
     def test_persistent_missing_done_fails_after_bounded_retries(self):
         """验收 2：连续缺结束标记 → 固定次数重试后按现状失败，工具不重复。"""
         client = ScriptedClient(
@@ -280,6 +343,59 @@ class LoopStreamRetryTest(unittest.TestCase):
                 ScriptedClient(),
                 stream_retry_backoff_seconds=float("nan"),
             )
+
+    def test_retry_backoff_honors_cancellation(self):
+        """退避不是裸 sleep：期间取消立即上抛，不再发起下一次模型请求。"""
+        client = ScriptedClient(
+            _truncated_script("半截", "truncated-1"),
+            _final_script("不应到达", "response-never"),
+        )
+        cancellation = CancellationToken()
+        timer = threading.Timer(0.05, cancellation.cancel)
+        timer.start()
+        # 默认 0.5s 退避按固定粒度轮询取消；取消在 ~0.05s 生效，重试不发生。
+        loop = AgentLoop(client)
+        try:
+            with self.assertRaises(AgentLoopCancelled):
+                loop.run(
+                    run_id=uuid4(),
+                    input_items=(UserMessage("input-1", "取消测试"),),
+                    provider="test-provider",
+                    model="test-model",
+                    cancellation=cancellation,
+                )
+        finally:
+            timer.join()
+        self.assertEqual(1, len(client.requests))
+
+    def test_retry_backoff_honors_ownership(self):
+        """退避期间 ownership 变更立即上抛，不再发起下一次模型请求。"""
+        client = ScriptedClient(
+            _truncated_script("半截", "truncated-1"),
+            _final_script("不应到达", "response-never"),
+        )
+        lost = threading.Event()
+        timer = threading.Timer(0.05, lost.set)
+        timer.start()
+
+        def ownership_lost() -> None:
+            if lost.is_set():
+                raise AgentLoopError("ownership_lost")
+
+        loop = AgentLoop(client)
+        try:
+            with self.assertRaises(AgentLoopError) as raised:
+                loop.run(
+                    run_id=uuid4(),
+                    input_items=(UserMessage("input-1", "所有权测试"),),
+                    provider="test-provider",
+                    model="test-model",
+                    ownership_guard=ownership_lost,
+                )
+        finally:
+            timer.join()
+        self.assertEqual("ownership_lost", raised.exception.code)
+        self.assertEqual(1, len(client.requests))
 
 
 class AdapterRetryableFlagTest(unittest.TestCase):
@@ -479,6 +595,42 @@ class _RecoveringFinalReplyModel:
         )
 
 
+class _ZeroContentOnceModel:
+    """round1 读文件；round2 适配器在 identity 建立前抛 retryable missing_done
+    （零内容即被截断的流没有 typed terminal，以普通适配器错误冒出）；round3 正常。"""
+
+    def __init__(self) -> None:
+        self.round = 0
+
+    def stream(self, request: ModelRequest) -> Iterable[ModelStreamEvent]:
+        self.round += 1
+        if self.round == 1:
+            from tests.test_runtime_assembly import _call, _stream
+
+            return _stream(
+                request,
+                _call(
+                    "read_file",
+                    {"path": "app.py", "start_line": 1, "max_lines": 50},
+                    "read",
+                ),
+                FinishReason.TOOL_CALLS,
+                "r1",
+            )
+        if self.round == 2:
+            raise OpenAICompatibleClientError(
+                "openai.missing_done", retryable=True,
+            )
+        from tests.test_runtime_assembly import _stream
+
+        return _stream(
+            request,
+            AssistantTextItem(0, "item-final", "读取完成"),
+            FinishReason.STOP,
+            "r-final",
+        )
+
+
 class _AlwaysTruncatedModel:
     """round1 读文件；之后的每一轮模型流都在 EOF 处缺结束标记。"""
 
@@ -617,6 +769,30 @@ class AppStreamRetryOutcomeTest(unittest.TestCase):
                     retry_records += 1
             cursor = page[-1].global_position
         self.assertGreaterEqual(retry_records, 1)
+
+    def test_adapter_error_before_identity_recovers_and_tool_runs_once(self):
+        """审查返工（端到端）：identity 前抛 retryable missing_done 一次、
+        然后正常 → 回合完成，工具只执行一次。原实现把这条普通适配器错误
+        直接上抛，整回合失败且一次都不重试。"""
+        model = _ZeroContentOnceModel()
+        app = self._app(model)
+
+        outcome = app.chat("read app.py and report")
+
+        self.assertTrue(outcome.ok, outcome.payload)
+        self.assertEqual("completed", outcome.payload["status"])
+        turn_id = UUID(outcome.payload["turn_id"])
+        # 工具调用只执行了一次：durable 结果恰好一条。
+        self.assertEqual(1, self._tool_result_count(app, turn_id))
+        # 模型轮次：工具轮 + 最终回复轮（重试不占新轮次）。
+        model_turns = [
+            event
+            for event in _execution_facts(app, turn_id)
+            if event.event_type == "model.turn-completed.v1"
+        ]
+        self.assertEqual(2, len(model_turns))
+        # 工具轮 + 失败的那次 + 重试成功的那次。
+        self.assertEqual(3, model.round)
 
     def test_persistent_missing_done_reports_final_reply_failed_code(self):
         """验收 2（应用层）：连续缺结束标记 → 稳定码 + 动作不重复。"""

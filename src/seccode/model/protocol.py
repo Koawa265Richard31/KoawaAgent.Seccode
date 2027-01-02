@@ -23,9 +23,19 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class ModelError(Exception):
-    """所有可安全跨 Agent Loop 边界传播的模型错误。"""
+    """所有可安全跨 Agent Loop 边界传播的模型错误。
 
-    def __init__(self, code: str) -> None:
+    ``retryable``（#76）是协议层的可重试标记：置位表示这条响应还没有任何
+    canonical 输出对外可见、上层可以重发同一个 ModelRequest。typed 流失败
+    （:class:`ModelStreamFailure`）与 response identity 建立前的适配器错误
+    都可以携带它；Agent Loop 只对「置位且未被消费」的错误做次数固定、短
+    退避的有界重试。
+    """
+
+    def __init__(self, code: str, *, retryable: bool = False) -> None:
+        if not isinstance(retryable, bool):
+            raise TypeError("retryable must be bool")
+        self.retryable = retryable
         self.code = _stable_code(code, "code")
         super().__init__(self.code)
 
@@ -46,11 +56,8 @@ class ModelStreamFailure(ModelError):
     ) -> None:
         if not isinstance(kind, StreamFailureKind):
             raise TypeError("kind must be StreamFailureKind")
-        if not isinstance(retryable, bool):
-            raise TypeError("retryable must be bool")
         self.kind = kind
-        self.retryable = retryable
-        super().__init__(code)
+        super().__init__(code, retryable=retryable)
 
 
 class InstructionRole(StrEnum):

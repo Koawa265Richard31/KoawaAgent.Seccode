@@ -92,7 +92,16 @@ def reasoning_sink_override(
 
 
 class OpenAICompatibleClientError(ModelError):
-    """尚未建立 response identity 时产生的安全适配器错误。"""
+    """尚未建立 response identity 时产生的安全适配器错误。
+
+    ``retryable`` 透传 ``_AdapterFault`` 的可重试分类（#76）：identity 建立
+    前就命中的可重试流中断（如响应体一开始就被截断、EOF 处缺 ``[DONE]``）
+    不丢标记；Agent Loop 在这条响应还没有任何输出对外可见时，按协议层
+    ``ModelError.retryable`` 做次数固定、短退避的有界重试。
+    """
+
+    def __init__(self, code: str, *, retryable: bool = False) -> None:
+        super().__init__(code, retryable=retryable)
 
 
 class _AdapterFault(Exception):
@@ -434,7 +443,9 @@ class OpenAICompatibleChatClient:
                 timeout=min(self._timeout_seconds, self._max_stream_seconds),
             )
         except _AdapterFault as exc:
-            raise OpenAICompatibleClientError(exc.code) from None
+            raise OpenAICompatibleClientError(
+                exc.code, retryable=exc.retryable,
+            ) from None
         except urllib.error.HTTPError as exc:
             exc.close()
             raise OpenAICompatibleClientError("openai.http_error") from None
@@ -487,7 +498,11 @@ class OpenAICompatibleChatClient:
                 yield failure
                 decoder.note_emitted(failure)
                 return
-            raise OpenAICompatibleClientError(exc.code) from None
+            # identity 建立前的可重试流中断保留 retryable 标记（#76）；空完成
+            # 的那支除外——它由 _stream 在本层做单次重试，不外泄。
+            raise OpenAICompatibleClientError(
+                exc.code, retryable=exc.retryable,
+            ) from None
         except (TimeoutError, OSError, urllib.error.URLError):
             fault = _AdapterFault(
                 "openai.stream_interrupted",
@@ -500,7 +515,9 @@ class OpenAICompatibleChatClient:
                 yield failure
                 decoder.note_emitted(failure)
                 return
-            raise OpenAICompatibleClientError(fault.code) from None
+            raise OpenAICompatibleClientError(
+                fault.code, retryable=fault.retryable,
+            ) from None
 
 
 class _ChatStreamDecoder:

@@ -445,6 +445,7 @@ class TurnCommands:
                     if latest is not result.turn:
                         result = TurnWorkerResult(
                             latest, result.loop_result, result.deferred,
+                            result.final_reply_failed,
                         )
                 return result
             queued = execution.runtime.get_turn(turn.turn_id)
@@ -630,7 +631,12 @@ class TurnCommands:
         if completed:
             # 写入时机只在该 Turn 成功完成后；重复写回由写回账本幂等处理。
             self._finalize_write_delivery(payload, truth.turn.turn_id)
-        return CommandOutcome(completed, truth.outcome_code, payload)
+        code = truth.outcome_code
+        if result.final_reply_failed and code == "turn_failed":
+            # #76: 主体动作已持久化、最终回复生成失败 → 与真正的执行失败
+            # 不同的稳定状态码；CLI 文案与 /resume 提示跟随这个码。
+            code = "turn_final_reply_failed"
+        return CommandOutcome(completed, code, payload)
 
     def _settle_parent_driver_state(self, turn_id: UUID) -> None:
         """Hand a settled Turn's delegation bookkeeping back for cleanup.

@@ -1382,8 +1382,9 @@ def _interactive_main(app, *, thinking: _ThinkingDisplay) -> int:
                     f"可在配置 budget_action_limits 中调大）。建议：把请求写得更具体，"
                     f"例如明确要创建的文件名和内容。"
                 )
-            else:
-                # D22 F6b：回合主体已完成但最终回复失败 → 可见的收尾摘要。
+            elif outcome.code == "turn_final_reply_failed":
+                # #76: 状态码与文案一致——只有「主体已完成、回复未生成」才
+                # 打收尾摘要并提示 /resume；真正的执行失败不再误标。
                 _print_turn_failure_summary(app, before_position, calls, config)
         _print_tool_trace(app, before_position, calls)
         print(

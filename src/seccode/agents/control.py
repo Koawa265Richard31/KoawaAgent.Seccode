@@ -448,6 +448,28 @@ class AgentControlPlane:
             )
         )
 
+    def child_id_for(
+        self,
+        parent_agent_id: UUID | None,
+        semantic_idempotency_key: str,
+    ) -> UUID:
+        """一次带语义键派单将得到的子 Agent id,签发之前即可确定性算出。
+
+        派单侧要在 spawn 之前给会话快照登记引用,引用事件里就得写这个 id;
+        派生公式只有 ``_spawn_command_id`` 这一份,这里只读地透出结果。
+        """
+
+        if (
+            not isinstance(semantic_idempotency_key, str)
+            or not semantic_idempotency_key
+            or len(semantic_idempotency_key) > 256
+        ):
+            raise AgentError("invalid_agent_idempotency")
+        return uuid5(
+            _spawn_command_id(parent_agent_id, semantic_idempotency_key),
+            "child",
+        )
+
     def _spawn_root(
         self,
         command_id: UUID,

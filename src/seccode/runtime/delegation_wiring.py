@@ -107,7 +107,12 @@ CAPTURE_WORKSPACE_SNAPSHOT_SPEC = ToolSpec(
     "dispatch_child_task 的 start 参数引用。无参数；返回的 start 字段形如 "
     "\"snapshot:<id>\"，其中 id 由本次调用生成并只属于本会话——把返回的 "
     "start 原样填进 dispatch_child_task 的 start 即可让编码子回合从这份快照"
-    "(含你此刻未提交的改动)建立副本。子 Agent 不能捕获快照。",
+    "(含你此刻未提交的改动)建立副本。子 Agent 不能捕获快照。\n"
+    "快照生命周期：被某次派单引用的快照，在引用它的子 Agent 全部进入终态后"
+    "自动回收；从未被引用的快照在本会话线程于本进程的首次恢复时回收"
+    "(重启之后的第一步恢复/派单/捕获)；同一会话的活跃快照达到 16 份时，"
+    "下一次捕获会先淘汰最旧的未被引用者。快照回收后再引用它，派单以 "
+    "delegation_start_snapshot_reclaimed 拒绝——此时重新捕获一份即可。",
     CaptureWorkspaceSnapshotArguments,
     {
         "type": "object",

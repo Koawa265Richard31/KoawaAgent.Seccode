@@ -970,6 +970,11 @@ class ThreadDelegationRuntime:
         self._roots: dict[str, Any] = {}
         self._root_runs: dict[str, Any] = {}
         self._recovered_threads: set[str] = set()
+        # 快照恢复点按线程记一次:从未被引用过的快照只在本进程的首次恢复时
+        # 回收(重启之后,或本进程首次碰到这个线程);之后的进程内 resume 与
+        # 派单都不再回收它们——上一回合刚捕获、审批后 resume 再引用的快照
+        # 必须还活着。
+        self._snapshot_recovered_threads: set[str] = set()
         self._counter = 0
         self._provider_adapter = SingleShotChildProvider(
             client, provider=provider, model=model,
@@ -1132,11 +1137,25 @@ class ThreadDelegationRuntime:
         )
         if root is None:
             return ()
+        # 恢复时的补查:recover_children 对每个子 Agent 走落定通知,引用它的
+        # 子 Agent 已全部终态的快照在那里回收(见 _reclaim_settled_child_snapshot)。
         reports = self.recover_children(root.agent_id)
-        # 恢复入口即重启恢复点:上次进程遗留的活跃快照,凡是不再被未终态
-        # 子 Agent 引用的,这里连带回收;仍被引用的原样保留。
-        self._snapshots.reclaim_idle(str(thread_id))
+        self._recover_thread_snapshots(thread_id)
         return reports
+
+    def _recover_thread_snapshots(self, thread_id) -> None:
+        """本进程对该线程的首次恢复点:回收上次进程遗留的活跃快照。
+
+        只在首次恢复时执行(之后的进程内 resume 与派单都跳过):解除上次
+        进程崩溃留下的幽灵引用,再把不再被未终态子 Agent 引用的活跃快照
+        回收掉。在途的 acquire→spawn 引用由 store 按失败闭合保留。
+        """
+
+        key = str(thread_id)
+        if key in self._snapshot_recovered_threads:
+            return
+        self._snapshot_recovered_threads.add(key)
+        self._snapshots.reclaim_idle(key)
 
     def _root_for_thread(self, thread_id):
         """F2:根 Agent 由会话签发(thread 绑定 + owner 匹配),每线程一次。"""
@@ -1206,6 +1225,10 @@ class ThreadDelegationRuntime:
         if self._is_delegated_turn(turn):
             raise AgentError("delegation_nested_unsupported")
         root = self._require_coding()
+        # 捕获也是线程的首次恢复点:先清上次进程遗留的活跃快照,再落新的
+        # 一份——这份快照之后要经得起进程内的 resume 与派单,不能被恢复
+        # 回收掉(引用它的派单会拿到已回收错误)。
+        self._recover_thread_snapshots(turn.thread_id)
         record = self._snapshots.capture(root, owner=str(turn.thread_id))
         return f"snapshot:{record.snapshot_id}"
 
@@ -1292,7 +1315,9 @@ class ThreadDelegationRuntime:
                 else:
                     # #51 的恢复重放:同键子 Agent 已存在,起点已随 spawn
                     # 持久;子 Agent 落定后快照可能已按终态回收,重放只取
-                    # 回执,不再核对快照现况。
+                    # 回执,不再核对快照现况。格式仍按新派单一样校验,保持
+                    # delegation_start_invalid 的稳定码(修复前经 require 校验)。
+                    self._snapshots.validate_reference(reference)
                     workspace_start = ("snapshot", reference)
         elif coding:
             workspace_start = ("workspace", _workspace_identity_ref(root_path))
@@ -1438,6 +1463,7 @@ class ThreadDelegationRuntime:
                     raise AgentError("agent_spawn_idempotency_conflict")
         else:
             dispatch_key = f"delegate:{turn_id}:{self._counter + 1}"
+        acquired_reference: tuple[str, str, UUID] | None = None
         if (
             existing is None
             and workspace_start is not None
@@ -1447,63 +1473,88 @@ class ThreadDelegationRuntime:
             # 版本写入,并发时登记与回收必有一方冲突后重读,已回收的快照
             # 不会派单,活跃的快照不会在 require 与 spawn 之间被回收删掉。
             # 同键重放(子 Agent 已存在)不重复登记:起点事实已持久。
+            child_agent_id = self._control.child_id_for(
+                parent_agent_id=root.agent_id,
+                semantic_idempotency_key=dispatch_key,
+            )
             self._snapshots.acquire(
                 workspace_start[1],
                 owner=str(thread_id),
-                agent_id=self._control.child_id_for(
-                    parent_agent_id=root.agent_id,
-                    semantic_idempotency_key=dispatch_key,
-                ),
+                agent_id=child_agent_id,
             )
-        if str(thread_id) not in self._recovered_threads:
-            # 首次拿到根后先恢复上次崩溃遗留的子回合事实,再开始新委派;
-            # 同一次恢复里回收上次进程遗留、已无未终态引用者的活跃快照。
-            self.recover_children(root.agent_id)
-            self._snapshots.reclaim_idle(str(thread_id))
-            self._recovered_threads.add(str(thread_id))
-        if existing is not None:
-            child = self._control.graph.load(existing.agent_id)
-            message = next(
-                (
-                    item
-                    for item in self._control.mailbox.load(child.agent_id)
-                    if item.idempotency_key == dispatch_key
-                ),
-                None,
-            )
-            if message is None:
-                message = self.dispatcher.dispatch(
-                    parent_agent_id=root.agent_id,
-                    child_agent_id=child.agent_id,
-                    body_ref=task,
-                    idempotency_key=dispatch_key,
-                    parent_run_id=root_run_id,
+            acquired_reference = (workspace_start[1], str(thread_id), child_agent_id)
+        try:
+            if str(thread_id) not in self._recovered_threads:
+                # 首次拿到根后先恢复上次崩溃遗留的子回合事实,再开始新委派;
+                # 同一次恢复里回收上次进程遗留、已无未终态引用者的活跃快照。
+                self.recover_children(root.agent_id)
+                self._recover_thread_snapshots(thread_id)
+                self._recovered_threads.add(str(thread_id))
+            if existing is not None:
+                child = self._control.graph.load(existing.agent_id)
+                message = next(
+                    (
+                        item
+                        for item in self._control.mailbox.load(child.agent_id)
+                        if item.idempotency_key == dispatch_key
+                    ),
+                    None,
                 )
+                if message is None:
+                    message = self.dispatcher.dispatch(
+                        parent_agent_id=root.agent_id,
+                        child_agent_id=child.agent_id,
+                        body_ref=task,
+                        idempotency_key=dispatch_key,
+                        parent_run_id=root_run_id,
+                    )
+                return self._dispatch_result(child, message, workspace_start)
+            next_counter = self._counter + 1
+            child = self._control.spawn_agent(
+                parent_agent_id=root.agent_id,
+                parent_run_id=root_run_id,
+                thread_id=thread_id,
+                task_id=f"delegate-{next_counter}",
+                principal_id=f"delegate-{next_counter}",
+                scopes=tuple(sorted(set(scopes))),
+                change_scope=tuple(sorted(set(paths))),
+                tool_scope=tool_scope,
+                workspace_start=workspace_start,
+                context_mode=ContextMode.FRESH,
+                semantic_idempotency_key=dispatch_key,
+            )
+            self._counter = next_counter
+            child = self._control.graph.load(child.agent_id)
+            message = self.dispatcher.dispatch(
+                parent_agent_id=root.agent_id,
+                child_agent_id=child.agent_id,
+                body_ref=task,
+                idempotency_key=dispatch_key,
+                parent_run_id=root_run_id,
+            )
             return self._dispatch_result(child, message, workspace_start)
-        next_counter = self._counter + 1
-        child = self._control.spawn_agent(
-            parent_agent_id=root.agent_id,
-            parent_run_id=root_run_id,
-            thread_id=thread_id,
-            task_id=f"delegate-{next_counter}",
-            principal_id=f"delegate-{next_counter}",
-            scopes=tuple(sorted(set(scopes))),
-            change_scope=tuple(sorted(set(paths))),
-            tool_scope=tool_scope,
-            workspace_start=workspace_start,
-            context_mode=ContextMode.FRESH,
-            semantic_idempotency_key=dispatch_key,
-        )
-        self._counter = next_counter
-        child = self._control.graph.load(child.agent_id)
-        message = self.dispatcher.dispatch(
-            parent_agent_id=root.agent_id,
-            child_agent_id=child.agent_id,
-            body_ref=task,
-            idempotency_key=dispatch_key,
-            parent_run_id=root_run_id,
-        )
-        return self._dispatch_result(child, message, workspace_start)
+        except BaseException:
+            if acquired_reference is not None:
+                # 派单在 acquire 与 spawn 之间失败的当下解除刚登记的引用:
+                # 引用者(spawn 没落库就)不会再出现,不解除的话这份快照被
+                # 幽灵引用挡住,永远回收不掉。引用者已经 spawn 的,store 按
+                # "引用者已出现"拒绝解除,起点事实由 spawn 事件兜着不受影响。
+                self._release_acquired_reference(*acquired_reference)
+            raise
+
+    def _release_acquired_reference(
+        self, snapshot_id: str, owner: str, child_agent_id: UUID,
+    ) -> None:
+        """派单失败后的引用解除;解除失败不掩盖派单本身的错误。"""
+
+        try:
+            self._snapshots.release_reference(
+                snapshot_id, owner=owner, agent_id=child_agent_id,
+            )
+        except AgentError as error:
+            _logger.warning(
+                "snapshot reference release after failed dispatch: %s", error.code,
+            )
 
     def run_delegation(
         self,

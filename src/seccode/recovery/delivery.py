@@ -79,6 +79,7 @@ def backfill_delivery_decisions(
         build_delivery_payload,
         canonical_text,
         decide_delivery,
+        delivery_view,
         lookup_projection,
         unavailable_placeholder,
     )
@@ -110,12 +111,17 @@ def backfill_delivery_decisions(
                 {"call_id": call_id, "matches": looked.get("matches")},
             )
         if looked.get("availability") == "published":
+            # The backfill IS the call's first delivery (the in-loop
+            # decision was lost in the crash window), so the same
+            # first-delivery view applies: the reference-only stack section
+            # (issue #57) never rides it - it stays readable through the
+            # by-reference read only.
             payload = build_delivery_payload(
                 call_id=call_id,
                 model_turn_id=model_turn_id,
                 delivery=DELIVERY_RECEIPT,
                 source_sha256=source_sha256,
-                delivered_content=canonical_text(looked["projection"]),
+                delivered_content=canonical_text(delivery_view(looked["projection"])),
                 projection_ref=looked.get("projection_ref"),
             )
         else:

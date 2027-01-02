@@ -719,6 +719,7 @@ def _parse_test_profiles(
             "producer_rules",
             "scratch_policy_ref",
             "budget_policy_ref",
+            "data_contact",
         }
         _reject_unknown(item, allowed, "invalid_test_profile")
         try:
@@ -750,6 +751,7 @@ def _parse_test_profiles(
                     producer_rules=tuple(item.get("producer_rules", ())),
                     scratch_policy_ref=item.get("scratch_policy_ref"),
                     budget_policy_ref=item.get("budget_policy_ref"),
+                    data_contact=item.get("data_contact") or "unknown",
                 )
             )
         except RuntimeConfigError:

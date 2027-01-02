@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..disclosure import DisclosureMode
 from ..verification.output_policy import MCP_BODY_VISIBILITY, MCP_POLICY_VERSION
 
 MAX_EXCERPT_CHARS = 2_000
@@ -101,6 +102,7 @@ def build_envelope(
     is_error: bool,
     rule: McpReleaseRule | None,
     isolation: str = "none",
+    disclosure_mode: DisclosureMode | None = None,
 ) -> dict:
     """Build the model-facing envelope for one MCP call result.
 
@@ -109,7 +111,18 @@ def build_envelope(
     process holding the invoking account's rights.  The envelope controls
     what comes BACK from the server; it says nothing about what the server
     itself can do, so the two are reported separately.
+
+    ``disclosure_mode`` (issue #57): under RESTRICTED disclosure an MCP
+    result is external body content whose contact range the Runtime cannot
+    confirm - it is handled as explicitly permitted fixed fields, so the
+    bounded excerpt is never released even when a rule allows one.  Full
+    mode keeps the rule-approved excerpt.
     """
+
+    if disclosure_mode is not None and not isinstance(
+        disclosure_mode, DisclosureMode
+    ):
+        raise TypeError("disclosure_mode must be DisclosureMode or None")
 
     envelope: dict = {
         "untrusted_mcp_result": True,
@@ -137,7 +150,9 @@ def build_envelope(
         # metadata must never make the envelope shape ambiguous.
         envelope.setdefault("result", None)
 
-    if rule.excerpt_chars is not None:
+    if rule.excerpt_chars is not None and (
+        disclosure_mode is not DisclosureMode.RESTRICTED
+    ):
         excerpt = redacted_body[: rule.excerpt_chars]
         envelope["result"] = excerpt
         envelope["result_visibility"] = "bounded_excerpt"

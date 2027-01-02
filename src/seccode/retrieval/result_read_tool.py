@@ -16,6 +16,7 @@ import json
 from dataclasses import dataclass
 from uuid import UUID
 
+from ..disclosure import DisclosureMode, DisclosureRecipient
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from ..tools.errors import tool_error_result
 from ..tools.registry import ToolRegistry
@@ -122,6 +123,8 @@ def register_result_read_tool(
     runtime,
     contract_resolver=None,
     dependency_scope: DependencyScope | None = None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
 ) -> None:
     """Register both read tools on a not-yet-sealed registry.
 
@@ -130,11 +133,29 @@ def register_result_read_tool(
     Callers without contracts (test doubles) get metadata granularity.
     Dependency names require current authority for either model-facing read;
     the immutable projection used by durable delivery is not rewritten.
+
+    ``disclosure_mode``/``recipient`` are the CURRENT runtime values: every
+    served projection is re-adjudicated against them at read time (issue
+    #57) - a body published under another mode or contact range is only
+    served when the current mode and recipient still allow it.
     """
+
+    if not isinstance(disclosure_mode, DisclosureMode):
+        raise TypeError("disclosure_mode must be DisclosureMode")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
 
     def current_projection_view(projection):
         if not isinstance(projection, dict):
             return projection
+        # Issue #57: re-adjudicate the recorded projection under the CURRENT
+        # mode/recipient before serving - never trust the production-time
+        # verdict alone.
+        from .projection import projection_read_view
+
+        projection = projection_read_view(
+            projection, disclosure_mode, recipient=recipient,
+        )
         diagnostics = projection.get("diagnostics")
         receipt = diagnostics.get("receipt") if isinstance(diagnostics, dict) else None
         if not isinstance(receipt, dict) or "missing_dependencies" not in receipt:

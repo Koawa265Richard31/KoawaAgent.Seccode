@@ -1097,6 +1097,7 @@ class DockerCommandRunner:
         """
 
         from ..verification.release_contracts import (
+            DataContact,
             ProfileContractError,
             ProfileReleaseContract,
             ReleaseMode,
@@ -1118,6 +1119,7 @@ class DockerCommandRunner:
                 producer_rules=profile.producer_rules,
                 scratch_policy_ref=profile.scratch_policy_ref,
                 budget_policy_ref=profile.budget_policy_ref,
+                data_contact=DataContact(profile.data_contact),
                 sensitive=profile.sensitive,
             )
         except ProfileContractError as error:

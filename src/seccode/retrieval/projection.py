@@ -53,9 +53,16 @@ from ..control.event_store import (
     StreamWrite,
     WrongExpectedVersion,
 )
-from ..disclosure import DisclosureMode, DisclosureRecipient
+from ..disclosure import (
+    DisclosureMode,
+    DisclosureRecipient,
+    intersect_disclosure_modes,
+    recorded_disclosure_mode,
+    recorded_recipient,
+)
 from ..verification.output_policy import BODY_VISIBILITY, POLICY_VERSION
 from ..verification.release_contracts import (
+    DataContact,
     ReleaseMode,
     effective_release_mode,
 )
@@ -185,6 +192,7 @@ def build_published_payload(
     body_ref: dict,
     disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
     recipient: DisclosureRecipient | None = None,
+    data_contact: DataContact | str | None = None,
 ) -> dict:
     """The exact stored payload of a published projection event (the
     delivered receipt content is this document's canonical JSON text).
@@ -194,12 +202,22 @@ def build_published_payload(
     restricted-origin result never becomes full-disclosure content.  The
     producing recipient (provider + model, endpoint recorded only) rides the
     payload too; records without it are legacy/unknown provenance.
+
+    ``data_contact`` (issue #57) persists the data source's contact
+    declaration with the projection so the by-reference read can
+    re-adjudicate the recorded body under the CURRENT mode instead of
+    trusting the production-time verdict.
     """
 
     if not isinstance(disclosure_mode, DisclosureMode):
         raise TypeError("disclosure_mode must be DisclosureMode")
     if recipient is not None and not isinstance(recipient, DisclosureRecipient):
         raise TypeError("recipient must be DisclosureRecipient or None")
+    if data_contact is not None and not isinstance(data_contact, DataContact):
+        if isinstance(data_contact, str):
+            data_contact = DataContact(data_contact)
+        else:
+            raise TypeError("data_contact must be DataContact, its value or None")
     payload = {
         "source_kind": source_kind,
         "visibility": BODY_VISIBILITY,
@@ -212,6 +230,8 @@ def build_published_payload(
     }
     if recipient is not None:
         payload["recipient"] = recipient.to_document()
+    if data_contact is not None:
+        payload["data_contact"] = data_contact.value
     return payload
 
 
@@ -415,6 +435,7 @@ class ResultProjectionStore:
         body_ref: dict,
         disclosure_mode: DisclosureMode = DisclosureMode.RESTRICTED,
         recipient: DisclosureRecipient | None = None,
+        data_contact: DataContact | str | None = None,
     ) -> str:
         """Append one projection event; idempotent per identity inputs.
 
@@ -436,6 +457,7 @@ class ResultProjectionStore:
             body_ref=body_ref,
             disclosure_mode=disclosure_mode,
             recipient=recipient,
+            data_contact=data_contact,
         )
         identity = (
             f"{turn_id}:{body_ref.get('model_turn_id')}:"
@@ -472,8 +494,8 @@ class ResultProjectionStore:
         """Fingerprint of a pre-recipient projection with the same identity.
 
         Legacy payloads carried no ``recipient`` (older ones also lacked
-        ``disclosure_mode``).  Only replaying the same fact content is
-        accepted; a genuinely different payload still raises
+        ``disclosure_mode`` and ``data_contact``).  Only replaying the same
+        fact content is accepted; a genuinely different payload still raises
         ``IdempotencyConflict``.
         """
 
@@ -481,7 +503,7 @@ class ResultProjectionStore:
             f"{turn_id}:{body_ref.get('model_turn_id')}:"
             f"{call_id}:{body_ref.get('source_content_sha256')}"
         )
-        added_fields = ("recipient", "disclosure_mode")
+        added_fields = ("recipient", "disclosure_mode", "data_contact")
 
         def core(document: dict) -> dict:
             return {
@@ -776,7 +798,9 @@ def build_test_fact_payload(
     """The exact published-payload document for one trusted test fact.
 
     Shared by publish_test_fact and the delivery decision so the delivered
-    content and the stored projection are byte-equal by construction.
+    content and the stored projection are byte-equal by construction (the
+    delivery strips the reference-only stack section, see
+    :func:`delivery_view`).
     """
 
     receipt = fact["receipt"]
@@ -795,6 +819,7 @@ def build_test_fact_payload(
         },
         disclosure_mode=disclosure_mode,
         recipient=recipient,
+        data_contact=receipt.get("data_contact"),
     )
 
 
@@ -826,7 +851,118 @@ def publish_test_fact(
         body_ref=body_ref,
         disclosure_mode=disclosure_mode,
         recipient=recipient,
+        data_contact=payload.get("data_contact"),
     )
+
+
+def delivery_view(payload: Mapping) -> dict:
+    """The model-visible FIRST-delivery view of one published projection.
+
+    Issue #57: the reference-only stack section (``reference_diagnostics``)
+    is published FOR the by-reference read chain - it is persisted with the
+    projection but never rides the first delivery, whose receipt already
+    carries the run status and the evidenced failing assertions.  The view
+    is a pure projection of the published payload; everything else stays
+    byte-identical.
+    """
+
+    document = dict(payload)
+    diagnostics = document.get("diagnostics")
+    if not isinstance(diagnostics, Mapping):
+        return document
+    receipt = diagnostics.get("receipt")
+    if not isinstance(receipt, Mapping) or "reference_diagnostics" not in receipt:
+        return document
+    stripped = {
+        key: value
+        for key, value in receipt.items()
+        if key != "reference_diagnostics"
+    }
+    document["diagnostics"] = {**diagnostics, "receipt": stripped}
+    return document
+
+
+def projection_read_view(
+    payload: Mapping,
+    current_mode: DisclosureMode,
+    *,
+    recipient: DisclosureRecipient | None = None,
+) -> dict:
+    """历史读取按当前披露模式重新裁决后的视图 (issue #57)。
+
+    A published projection is served only under the intersection of the
+    mode recorded at production time and the CURRENT mode; the contact
+    declaration persisted with the receipt decides whether the bounded
+    failure body (excerpt or reference stack) may still be served:
+
+    - restricted-effective + disclosable contact: the body stays readable;
+    - restricted-effective + real contact: fixed fields only - a result
+      first issued as fixed fields never yields a stack here, because its
+      body was never published and any recorded body is stripped;
+    - restricted-effective + unconfirmed/unknown contact: the body is
+      stripped; a legacy projection without a recorded mode follows the #55
+      rule (fixed fields under restricted, legacy body under full mode);
+    - a producing recipient that does not match the ACTUAL current
+      recipient keeps fixed fields only.
+
+    The view never widens what was published; it only narrows.
+    """
+
+    if not isinstance(current_mode, DisclosureMode):
+        raise TypeError("current_mode must be DisclosureMode")
+    if recipient is not None and not isinstance(recipient, DisclosureRecipient):
+        raise TypeError("recipient must be DisclosureRecipient or None")
+
+    document = _plain_json(payload)
+    producing = recorded_disclosure_mode(document)
+    raw_contact = document.get("data_contact")
+    if isinstance(raw_contact, DataContact):
+        contact = raw_contact
+    elif isinstance(raw_contact, str):
+        try:
+            contact = DataContact(raw_contact)
+        except ValueError:
+            contact = DataContact.UNKNOWN
+    else:
+        contact = DataContact.UNKNOWN
+
+    keep_body = True
+    producing_recipient = recorded_recipient(document)
+    if producing_recipient is not None and (
+        recipient is None or not producing_recipient.same_identity(recipient)
+    ):
+        # Recipient identity is checked exactly like history/summary reuse:
+        # a mismatch keeps the fixed fields only.
+        keep_body = False
+    elif producing is None:
+        # Legacy projection without a recorded mode (pre-#55/#57): the #55
+        # rule applies - restricted mode keeps fixed fields only, full mode
+        # may still serve the legacy body (never marked full-origin).
+        keep_body = current_mode is DisclosureMode.FULL
+    else:
+        effective = intersect_disclosure_modes(current_mode, producing)
+        if effective is DisclosureMode.RESTRICTED and (
+            contact is not DataContact.DISCLOSABLE
+        ):
+            keep_body = False
+
+    if keep_body:
+        return document
+    diagnostics = document.get("diagnostics")
+    if not isinstance(diagnostics, Mapping):
+        return document
+    receipt = diagnostics.get("receipt")
+    if not isinstance(receipt, Mapping):
+        return document
+    stripped_receipt = dict(receipt)
+    stripped_receipt.pop("reference_diagnostics", None)
+    diagnostic = stripped_receipt.get("diagnostic")
+    if isinstance(diagnostic, Mapping):
+        stripped_diagnostic = dict(diagnostic)
+        stripped_diagnostic.pop("diagnostics_excerpt", None)
+        stripped_receipt["diagnostic"] = stripped_diagnostic
+    document["diagnostics"] = {**diagnostics, "receipt": stripped_receipt}
+    return document
 
 
 def lookup_projection(
@@ -1145,7 +1281,9 @@ def make_test_receipt_publisher(
     returns the DELIVERY DECISION for the loop to persist and serve:
 
     - ``{"delivery": "receipt", "content": <canonical projection JSON>}``
-      derived from the exact published payload, or
+      derived from the exact published payload through the first-delivery
+      view (:func:`delivery_view` - the reference-only stack section never
+      rides the first delivery), or
     - ``{"delivery": "projection_unavailable", "content": <placeholder>}``
       when publication failed or the source cannot be proven (fail-closed).
 
@@ -1280,7 +1418,7 @@ def make_test_receipt_publisher(
                 }
             return {
                 "delivery": DELIVERY_RECEIPT,
-                "content": canonical_text(payload),
+                "content": canonical_text(delivery_view(payload)),
                 "source_content_sha256": source_sha256,
                 "model_turn_id": str(result_message.call_ref.model_turn_id),
                 "call_id": call_id,

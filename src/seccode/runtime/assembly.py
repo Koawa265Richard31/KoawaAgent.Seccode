@@ -848,6 +848,7 @@ def _retrieval_registrar(
     dependency_scope=None,
     disclosure_mode=None,
     recipient=None,
+    disclosure_approvals=None,
 ):
     def _register_retrieval_tools(built_registry):
         # Hardening 2026-09-19 (WP-E): metadata-only history recall for the
@@ -871,6 +872,7 @@ def _retrieval_registrar(
             runtime=control.runtime,
             contract_resolver=getattr(runner, "release_contract", None),
             dependency_scope=dependency_scope,
+            disclosure_approvals=disclosure_approvals,
             **(
                 {}
                 if disclosure_mode is None
@@ -879,6 +881,14 @@ def _retrieval_registrar(
         )
 
     return _register_retrieval_tools
+
+
+def _disclosure_approvals(control: ControlPlaneRuntime):
+    """Issue #58: 披露人工审批入口；与审批服务共用同一事件库。"""
+
+    from ..disclosure_approval import DisclosureApprovalService
+
+    return DisclosureApprovalService(control.approvals)
 
 
 def _dependency_scope(config: RuntimeConfig):
@@ -1208,6 +1218,7 @@ def _assemble_sandbox_write_plane(
                     control, runner,
                     disclosure_mode=config.disclosure_mode,
                     recipient=recipient_from_provider(config.provider),
+                    disclosure_approvals=_disclosure_approvals(control),
                 ),
             ),
             protected_patterns=tuple(config.policy.protected_paths),
@@ -1215,6 +1226,7 @@ def _assemble_sandbox_write_plane(
             delivery_status=lambda: model_delivery_status(control.approvals, mode),
             disclosure_mode=config.disclosure_mode,
             recipient=recipient_from_provider(config.provider),
+            disclosure_approvals=_disclosure_approvals(control),
         )
         return _finish_execution_plane(
             control,
@@ -1375,6 +1387,7 @@ def _assemble_workspace_write_plane(
                     control, runner,
                     disclosure_mode=config.disclosure_mode,
                     recipient=recipient_from_provider(config.provider),
+                    disclosure_approvals=_disclosure_approvals(control),
                 ),
             ),
             protected_patterns=tuple(config.policy.protected_paths),
@@ -1382,6 +1395,7 @@ def _assemble_workspace_write_plane(
             workspace_scope=workspace_scope(config.workspace_mode),
             disclosure_mode=config.disclosure_mode,
             recipient=recipient_from_provider(config.provider),
+            disclosure_approvals=_disclosure_approvals(control),
         )
         mcp_sessions, mcp_bindings = _connect_execution_mcp_servers(
             control, granted_plan, launcher_builder=launcher_builder,
@@ -1504,6 +1518,7 @@ def _assemble_user_trust_plane(
                 control, runner,
                 disclosure_mode=config.disclosure_mode,
                 recipient=recipient_from_provider(config.provider),
+                disclosure_approvals=_disclosure_approvals(control),
             ),
         ),
         protected_patterns=tuple(config.policy.protected_paths),
@@ -1517,6 +1532,7 @@ def _assemble_user_trust_plane(
         include_repository_wide_tools=False,
         disclosure_mode=config.disclosure_mode,
         recipient=recipient_from_provider(config.provider),
+        disclosure_approvals=_disclosure_approvals(control),
     )
     mcp_sessions: tuple = ()
     try:
@@ -1704,6 +1720,7 @@ def assemble_execution_plane(
             control, runner, dependency_scope=dependency_scope,
             disclosure_mode=config.disclosure_mode,
             recipient=recipient_from_provider(config.provider),
+            disclosure_approvals=_disclosure_approvals(control),
         )
         shell_registrar = _shell_registrar(config)
         builtin_registry = build_verified_coding_tool_registry(
@@ -1724,6 +1741,7 @@ def assemble_execution_plane(
             dependency_scope=dependency_scope,
             disclosure_mode=config.disclosure_mode,
             recipient=recipient_from_provider(config.provider),
+            disclosure_approvals=_disclosure_approvals(control),
         )
         mcp_sessions, mcp_bindings = _connect_execution_mcp_servers(
             control, granted_plan, launcher_builder=launcher_builder,

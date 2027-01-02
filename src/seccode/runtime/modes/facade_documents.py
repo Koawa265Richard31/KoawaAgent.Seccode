@@ -20,11 +20,13 @@ from ...authorization.approval_service import (
     SubjectApprovalRecord,
     SubjectApprovalStatus,
 )
+from ...disclosure_approval import operator_document as disclosure_document
 from ...errors import AgentError
 from ...workspace.delivery_journal import DeliveryJournal
 
 __all__ = [
     "KIND_DELIVERY",
+    "KIND_DISCLOSURE",
     "KIND_MCP",
     "KIND_READ",
     "ModeOutcome",
@@ -49,6 +51,8 @@ __all__ = [
 KIND_READ = ApprovalSubjectKind.READ_EXPANSION
 KIND_MCP = ApprovalSubjectKind.MCP_EXPANSION
 KIND_DELIVERY = ApprovalSubjectKind.WORKSPACE_DELIVERY
+# Issue #58: disclosure approval of one test result's fixed excerpts.
+KIND_DISCLOSURE = ApprovalSubjectKind.DISCLOSURE
 
 #: 交付应用失败中代表“请求已过期/候选已变”的稳定错误码。
 STALE_DELIVERY_CODES = frozenset({
@@ -108,6 +112,8 @@ def subject_document(
         return read_document(record)
     if record.kind is KIND_MCP:
         return mcp_document(record)
+    if record.kind is KIND_DISCLOSURE:
+        return disclosure_document(record)
     raise AgentError("approval_subject_invalid")
 
 

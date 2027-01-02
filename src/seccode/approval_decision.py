@@ -28,6 +28,10 @@ class ApprovalSubjectKind(StrEnum):
     READ_EXPANSION = "read_expansion"
     MCP_EXPANSION = "mcp_expansion"
     WORKSPACE_DELIVERY = "workspace_delivery"
+    # Issue #58: disclosure approval of one test result's fixed excerpts for
+    # one bound model recipient; the decision is written only by the local
+    # CLI (models and tools cannot resolve it).
+    DISCLOSURE = "disclosure"
 
 
 @dataclass(frozen=True, slots=True, repr=False)

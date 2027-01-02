@@ -14,7 +14,12 @@ from ..authorization.approval_service import (
     ApprovalRecord,
     ApprovalStatus,
 )
+from ..approval_decision import ApprovalSubjectKind
 from ..disclosure import DisclosureMode
+from ..disclosure_approval import (
+    DisclosureApprovalService,
+    operator_document as disclosure_operator_document,
+)
 from ..errors import AgentError
 from ..mcp.activation import McpActivationError
 from ..sandbox.runtime import DockerSandboxDoctor
@@ -96,6 +101,13 @@ class ApprovalCommands:
             # is persisted before any mode applies it.
             subject = self.assembled.approvals.load_subject(resolved_id)
             if subject is not None:
+                if subject.kind is ApprovalSubjectKind.DISCLOSURE:
+                    # Issue #58: disclosure approvals resolve ONLY here - the
+                    # local CLI command is the sole writer of the decision;
+                    # models and tools have no resolve path.
+                    return self._resolve_disclosure_approval(
+                        subject, approved, expected_version,
+                    )
                 return self._resolve_subject_approval(
                     subject, approved, expected_version,
                 )
@@ -161,6 +173,33 @@ class ApprovalCommands:
             return CommandOutcome(False, "invalid_approval_request_id", {})
 
     # ------------------------------------------------ typed subject approvals
+
+    def _resolve_disclosure_approval(
+        self,
+        record,
+        approved: bool,
+        expected_version: int | None,
+    ) -> CommandOutcome:
+        """本地 CLI 落定一条披露审批（批准/拒绝/过期都写类型化事件）。"""
+
+        try:
+            version = (
+                record.version if expected_version is None else expected_version
+            )
+            settled = DisclosureApprovalService(
+                self.assembled.approvals,
+            ).resolve(
+                UUID(str(record.request_id)),
+                approved,
+                expected_version=version,
+            )
+        except (ApprovalError, AgentError) as exc:
+            return _failure(exc)
+        return CommandOutcome(
+            approved,
+            f"disclosure_approval_{settled.status.value}",
+            {"approval": disclosure_operator_document(settled)},
+        )
 
     def _resolve_subject_approval(
         self,

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from ..disclosure import DisclosureMode, DisclosureRecipient
+from ..disclosure_approval import DisclosureApprovalService
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from ..tools.errors import tool_error_result
 from ..tools.registry import ToolRegistry
@@ -125,6 +126,7 @@ def register_result_read_tool(
     dependency_scope: DependencyScope | None = None,
     disclosure_mode: DisclosureMode = DisclosureMode.FULL,
     recipient: DisclosureRecipient | None = None,
+    disclosure_approvals: DisclosureApprovalService | None = None,
 ) -> None:
     """Register both read tools on a not-yet-sealed registry.
 
@@ -138,12 +140,23 @@ def register_result_read_tool(
     served projection is re-adjudicated against them at read time (issue
     #57) - a body published under another mode or contact range is only
     served when the current mode and recipient still allow it.
+
+    ``disclosure_approvals`` (issue #58, optional) augments a served
+    ``contact_unconfirmed`` notice with the fixed excerpts of a GRANTED,
+    unexpired approval - and only for the bound recipient; denial, expiry
+    or a recipient mismatch keep the bare notice.
     """
 
     if not isinstance(disclosure_mode, DisclosureMode):
         raise TypeError("disclosure_mode must be DisclosureMode")
     if recipient is not None and not isinstance(recipient, DisclosureRecipient):
         raise TypeError("recipient must be DisclosureRecipient or None")
+    if disclosure_approvals is not None and not isinstance(
+        disclosure_approvals, DisclosureApprovalService,
+    ):
+        raise TypeError(
+            "disclosure_approvals must be DisclosureApprovalService or None",
+        )
 
     def current_projection_view(projection):
         if not isinstance(projection, dict):
@@ -156,6 +169,12 @@ def register_result_read_tool(
         projection = projection_read_view(
             projection, disclosure_mode, recipient=recipient,
         )
+        if disclosure_approvals is not None:
+            # Issue #58: attach the approved fixed excerpts of a granted,
+            # unexpired, recipient-matched approval - nothing else changes.
+            projection = disclosure_approvals.approved_disclosure_view(
+                projection, recipient=recipient,
+            )
         diagnostics = projection.get("diagnostics")
         receipt = diagnostics.get("receipt") if isinstance(diagnostics, dict) else None
         if not isinstance(receipt, dict) or "missing_dependencies" not in receipt:

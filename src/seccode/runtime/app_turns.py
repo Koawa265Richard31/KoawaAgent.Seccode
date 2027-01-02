@@ -564,13 +564,17 @@ class TurnCommands:
             "children": children,
             # ok=false with this code is a parked parent, not a failed task:
             # the payload carries the way to continue it, so a one-shot run /
-            # resume caller knows the next step (#51 review round 6).
+            # resume caller knows the next step (#51 review round 6).  The
+            # wording matches the model-face wait contract (#72): the parent
+            # parks until its dispatched child tasks settle and resumes on
+            # its own; capacity only delays that resume.
             "next": {
                 "action": "resume",
                 "command": f"resume --turn-id {turn.turn_id}",
                 "note": (
-                    "父回合因子回合尚未收场而暂停,本次命令没有产出任务结果;"
-                    "等执行名额释放后用上面的命令续跑。"
+                    "父回合在等待派出的子任务收场,本次命令没有产出任务结果;"
+                    "子任务收场后父回合会自动续跑,执行名额不足时等名额释放"
+                    "后用上面的命令续跑。"
                 ),
             },
         })

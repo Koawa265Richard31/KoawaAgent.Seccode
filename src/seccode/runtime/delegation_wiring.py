@@ -45,7 +45,10 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
     "父级已有的能力名——不认识的权限名会以 delegation_scope_invalid 拒绝，"
     "回执里会列出合法取值；超出父级的真越权仍是 child_scope_escalation。"
     "start 可选指定子回合副本的起点：commit 提交引用或本会话快照引用；"
-    "省略保持当前父级工作目录。",
+    "省略保持当前父级工作目录。wait 默认 true：入队后本工具一直等到这个"
+    "子任务收场并交回它的结果。要并行派多个子任务时逐个用 wait=false 派出"
+    "（每次都立即返回入队回执、不等待），全部派完后调用 wait_child_tasks "
+    "一次性等待。",
     DelegationArguments,
     {
         "type": "object",
@@ -98,6 +101,17 @@ DISPATCH_CHILD_TASK_SPEC = ToolSpec(
                     "回收或不属于本会话时派单被拒，不会启动子回合。"
                 ),
             },
+            "wait": {
+                "type": "boolean",
+                # 缺省即 true(等待语义),由 DelegationArguments 的字段默认值
+                # 兜底;这里只描述两种取值的差别。
+                "description": (
+                    "默认 true：入队后等待这个子任务收场，结果由本工具交回。"
+                    "false：入队后立即返回回执（child_state=queued 和 "
+                    "message_id），不等待——先把要并行的子任务都派出，再调用 "
+                    "wait_child_tasks 一次性等待全部未决子任务。"
+                ),
+            },
         },
         "required": ["task"],
         "additionalProperties": False,
@@ -112,6 +126,13 @@ class CaptureWorkspaceSnapshotArguments:
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class WaitChildTasksArguments:
+    """``wait_child_tasks`` 无参数:等待对象由运行时按持久事实发现(#72)。"""
+
+    pass
+
+
 CAPTURE_WORKSPACE_SNAPSHOT_SPEC = ToolSpec(
     "capture_workspace_snapshot",
     "把本会话父级当前工作目录(含未提交改动)捕获成一份工作区快照，供后续 "
@@ -120,6 +141,28 @@ CAPTURE_WORKSPACE_SNAPSHOT_SPEC = ToolSpec(
     "start 原样填进 dispatch_child_task 的 start 即可让编码子回合从这份快照"
     "(含你此刻未提交的改动)建立副本。子 Agent 不能捕获快照。",
     CaptureWorkspaceSnapshotArguments,
+    {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    },
+)
+
+WAIT_CHILD_TASKS_SPEC = ToolSpec(
+    "wait_child_tasks",
+    "等待你派出的全部未决子任务收场，并把结果交回。无参数:等待对象由 "
+    "Runtime 按持久事实发现——已登记的等待集合加上尚未收场的子任务，不需要"
+    "你回传派单回执。没有未决子任务时立即返回明确回执（complete=true、"
+    "pending=0），不会进入永久等待。有未决子任务时，父回合持久暂停并释放"
+    "执行名额，子任务继续运行；每条结果到达都会唤醒父回合，把新收场的结果"
+    "按持久化投递时间排序交回:complete=false 时还有 pending 个未决，继续"
+    "调用本工具等待其余子任务；等待期间仍可用 dispatch_child_task 的 "
+    "wait=false 派新的子任务，它们会并入同一个等待集合。集合内全部子任务"
+    "都收场后回执 complete=true。results 里编码子回合的补丁已试放验证，"
+    "把 patch_json 原样作为 patch_json 参数调用 apply_patch 即可落盘。"
+    "子 Agent 不能调用本工具。",
+    WaitChildTasksArguments,
     {
         "type": "object",
         "properties": {},
@@ -229,6 +272,65 @@ class _HolderCaptureSnapshotHandler:
         )
 
 
+class _WaitChildTasksTool:
+    """``wait_child_tasks`` 工具处理器:整集等待或返回当前回执(#72)。
+
+    没有未决子任务时返回明确回执;有未决子任务时 :meth:`wait_child_tasks`
+    抛出 :class:`DelegationWaiting`,账本把这次调用放回待重放、父回合随后
+    持久暂停并释放执行名额——异常必须原样向上传播,不能在这里转成回执。
+    """
+
+    def __init__(self, delegation: ThreadDelegationRuntime) -> None:
+        self._delegation = delegation
+
+    def __call__(
+        self,
+        arguments: WaitChildTasksArguments,
+        *,
+        context: ToolExecutionContext,
+    ) -> ToolExecutionResult:
+        try:
+            receipt = self._delegation.wait_child_tasks(
+                turn_id=context.turn_id,
+            )
+        except AgentError as error:
+            return ToolExecutionResult(
+                json.dumps(
+                    {"error": {"code": error.code}},
+                    ensure_ascii=False, sort_keys=True,
+                ),
+                is_error=True,
+            )
+        return ToolExecutionResult(
+            json.dumps(receipt, ensure_ascii=False, sort_keys=True)
+        )
+
+
+class _HolderWaitChildTasksHandler:
+    """注册期 handler:每次调用都从 holder 读取装配完成后的运行时。"""
+
+    def __init__(self, holder: DelegationHolder) -> None:
+        self._holder = holder
+
+    def __call__(
+        self,
+        arguments: WaitChildTasksArguments,
+        *,
+        context: ToolExecutionContext,
+    ) -> ToolExecutionResult:
+        delegation = self._holder.resolve()
+        if delegation is None:
+            return ToolExecutionResult(
+                json.dumps(
+                    {"error": {"code": "delegation_unavailable"}},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                is_error=True,
+            )
+        return _WaitChildTasksTool(delegation)(arguments, context=context)
+
+
 def delegation_registrar(holder: DelegationHolder):
     """返回 registry 构建期 registrar（必须在 seal 之前调用一次）。"""
 
@@ -240,6 +342,10 @@ def delegation_registrar(holder: DelegationHolder):
         registry.register(
             CAPTURE_WORKSPACE_SNAPSHOT_SPEC,
             _HolderCaptureSnapshotHandler(holder),
+        )
+        registry.register(
+            WAIT_CHILD_TASKS_SPEC,
+            _HolderWaitChildTasksHandler(holder),
         )
 
     return register
@@ -293,6 +399,7 @@ def build_delegation(
 __all__ = [
     "CAPTURE_WORKSPACE_SNAPSHOT_SPEC",
     "DISPATCH_CHILD_TASK_SPEC",
+    "WAIT_CHILD_TASKS_SPEC",
     "DelegationHolder",
     "build_delegation",
     "delegation_registrar",

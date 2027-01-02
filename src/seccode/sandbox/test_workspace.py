@@ -34,6 +34,11 @@ _TOTAL_BYTES_BUDGET = 16 * 1024 * 1024
 _DIAGNOSTIC_LINE = re.compile(
     r"AssertionError|assert\s|FAILED|ERROR|Error|Traceback|Exception|FAIL",
 )
+# Evidence-backed failure locations (issue #57): a location rides an
+# assertion only when the run's own output states it - never inferred.
+_FRAME_FILE_LINE = re.compile(r'^\s*File "(.+)", line (\d+)')
+_SELF_LOCATION = re.compile(r"^(\S+?\.(?:py|tsx?|go|rs)):(\d+):")
+_SUMMARY_NODE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
 _MAX_EXCERPT_LINES = 10
 _MAX_EXCERPT_CHARS = 200
 
@@ -199,19 +204,25 @@ def prepare_test_workspace(
         workspace.cleanup()
 
 
-def extract_diagnostics(stdout_text: str) -> dict:
-    """Bounded structured excerpt of an isolated run's output.
+def extract_failure_diagnostics(stdout_text: str) -> dict:
+    """Bounded failure diagnostics of a run's output, with locations.
 
-    Returns at most ``_MAX_EXCERPT_LINES`` lines of ``_MAX_EXCERPT_CHARS``
-    chars each, split into assertion lines and the head of the first
-    traceback.  This is the model-visible "detailed safe diagnostics" for
-    synthetic/isolated runs - never a raw body dump.
+    One walk serves both receipt shapes (issue #57): the legacy excerpt
+    (``extract_diagnostics``) and the restricted-disclosable receipt, whose
+    assertion entries additionally carry the test file and line number when
+    the output itself evidences them - the deepest traceback frame before
+    the exception line, an inline ``path:N:`` location on the line, or the
+    ``FAILED <nodeid> - msg`` summary file.  Locations are never inferred
+    from anything but the run's own output, so a business-source path rides
+    only when a traceback frame actually shows it.
     """
 
-    assertions: list[str] = []
+    entries: list[dict] = []
+    assertion_count = 0
     stack_head: list[str] = []
     in_traceback = False
     exception_seen = False
+    frame: tuple[str, int] | None = None
     collected = 0
     for raw_line in stdout_text.splitlines():
         line = raw_line.rstrip()[:_MAX_EXCERPT_CHARS]
@@ -220,39 +231,99 @@ def extract_diagnostics(stdout_text: str) -> dict:
         if line.startswith("Traceback"):
             in_traceback = True
             exception_seen = False
+            frame = None
             if collected < _MAX_EXCERPT_LINES:
                 stack_head.append(line)
                 collected += 1
             continue
         if in_traceback:
             indented = line.startswith((" ", "\t"))
-            if indented and len(stack_head) < 5:
-                if collected < _MAX_EXCERPT_LINES:
-                    stack_head.append(line)
-                    collected += 1
-                continue
-            if not indented and not exception_seen:
-                # The exception line itself.
+            if indented:
+                frame_match = _FRAME_FILE_LINE.match(line)
+                if frame_match is not None:
+                    frame = (frame_match.group(1), int(frame_match.group(2)))
+                if len(stack_head) < 5:
+                    if collected < _MAX_EXCERPT_LINES:
+                        stack_head.append(line)
+                        collected += 1
+                    continue
+                # stack_head full: the line still falls through to the
+                # ordinary assertion matching only (legacy behaviour).
+                in_traceback = False
+            elif not exception_seen:
+                # The exception line itself: stack evidence, and the
+                # assertion entry whose location the preceding frame pins.
                 exception_seen = True
                 if collected < _MAX_EXCERPT_LINES:
                     stack_head.append(line)
                     collected += 1
+                entries.append(
+                    {
+                        "text": line,
+                        "file": frame[0] if frame is not None else None,
+                        "line": frame[1] if frame is not None else None,
+                        "exception": True,
+                    }
+                )
                 continue
-            # Anything after the exception line is NOT stack - fall through
-            # to the ordinary assertion matching only.
-            in_traceback = False
+            else:
+                # Anything after the exception line is NOT stack - fall
+                # through to the ordinary assertion matching only.
+                in_traceback = False
+        file: str | None = None
+        line_number: int | None = None
+        inline = _SELF_LOCATION.match(line)
+        if inline is not None:
+            file, line_number = inline.group(1), int(inline.group(2))
+        elif in_traceback and frame is not None:
+            file, line_number = frame
+        else:
+            summary = _SUMMARY_NODE.match(line)
+            if summary is not None and "::" in summary.group(1):
+                file = summary.group(1).split("::", 1)[0]
         if (
             _DIAGNOSTIC_LINE.search(line)
             and not in_traceback
-            and len(assertions) < 5
+            and assertion_count < 5
             and collected < _MAX_EXCERPT_LINES
         ):
-            assertions.append(line)
+            entries.append(
+                {
+                    "text": line,
+                    "file": file,
+                    "line": line_number,
+                    "exception": False,
+                }
+            )
+            assertion_count += 1
             collected += 1
         if collected >= _MAX_EXCERPT_LINES:
             break
     return {
-        "assertions": assertions[:5],
+        "assertions": entries,
         "stack_head": stack_head[:5],
         "excerpt_lines": collected,
+    }
+
+
+def extract_diagnostics(stdout_text: str) -> dict:
+    """Bounded structured excerpt of an isolated run's output.
+
+    Returns at most ``_MAX_EXCERPT_LINES`` lines of ``_MAX_EXCERPT_CHARS``
+    chars each, split into assertion lines and the head of the first
+    traceback.  This is the model-visible "detailed safe diagnostics" for
+    synthetic/isolated runs - never a raw body dump.  Built on the same
+    walk as :func:`extract_failure_diagnostics`; the legacy shape keeps
+    plain assertion texts (exception lines stay stack evidence only).
+    """
+
+    structured = extract_failure_diagnostics(stdout_text)
+    return {
+        "assertions": [
+            entry["text"]
+            for entry in structured["assertions"]
+            if not entry["exception"]
+        ],
+        "stack_head": structured["stack_head"],
+        "excerpt_lines": structured["excerpt_lines"],
     }

@@ -842,7 +842,12 @@ def _verification_limits(config: RuntimeConfig) -> VerificationLimits:
 
 
 def _retrieval_registrar(
-    control: ControlPlaneRuntime, runner, *, dependency_scope=None
+    control: ControlPlaneRuntime,
+    runner,
+    *,
+    dependency_scope=None,
+    disclosure_mode=None,
+    recipient=None,
 ):
     def _register_retrieval_tools(built_registry):
         # Hardening 2026-09-19 (WP-E): metadata-only history recall for the
@@ -855,7 +860,9 @@ def _retrieval_registrar(
         # R2 slice (b) + N1: read/search published result projections -
         # thread-scoped, three-valued availability, no raw bodies.  The
         # contract resolver gives the search per-profile granularity from
-        # the CURRENT release contracts.
+        # the CURRENT release contracts.  Issue #57: the read chain
+        # re-adjudicates each served projection under the CURRENT mode and
+        # recipient instead of trusting the production-time verdict.
         from ..retrieval.result_read_tool import register_result_read_tool
 
         register_result_read_tool(
@@ -864,6 +871,11 @@ def _retrieval_registrar(
             runtime=control.runtime,
             contract_resolver=getattr(runner, "release_contract", None),
             dependency_scope=dependency_scope,
+            **(
+                {}
+                if disclosure_mode is None
+                else {"disclosure_mode": disclosure_mode, "recipient": recipient}
+            ),
         )
 
     return _register_retrieval_tools
@@ -1192,7 +1204,11 @@ def _assemble_sandbox_write_plane(
             plan_board=plan_board,
             post_build_registrars=(
                 *post_build_registrars,
-                _retrieval_registrar(control, runner),
+                _retrieval_registrar(
+                    control, runner,
+                    disclosure_mode=config.disclosure_mode,
+                    recipient=recipient_from_provider(config.provider),
+                ),
             ),
             protected_patterns=tuple(config.policy.protected_paths),
             workspace_scope=workspace_scope(config.workspace_mode),
@@ -1355,7 +1371,11 @@ def _assemble_workspace_write_plane(
             plan_board=plan_board,
             post_build_registrars=(
                 *post_build_registrars,
-                _retrieval_registrar(control, runner),
+                _retrieval_registrar(
+                    control, runner,
+                    disclosure_mode=config.disclosure_mode,
+                    recipient=recipient_from_provider(config.provider),
+                ),
             ),
             protected_patterns=tuple(config.policy.protected_paths),
             write_gate=_workspace_write_path_gate(session),
@@ -1480,7 +1500,11 @@ def _assemble_user_trust_plane(
         plan_board=plan_board,
         post_build_registrars=(
             *post_build_registrars,
-            _retrieval_registrar(control, runner),
+            _retrieval_registrar(
+                control, runner,
+                disclosure_mode=config.disclosure_mode,
+                recipient=recipient_from_provider(config.provider),
+            ),
         ),
         protected_patterns=tuple(config.policy.protected_paths),
         read_gate=channel.read_gate,
@@ -1678,6 +1702,8 @@ def assemble_execution_plane(
         dependency_scope = _dependency_scope(config)
         register_retrieval = _retrieval_registrar(
             control, runner, dependency_scope=dependency_scope,
+            disclosure_mode=config.disclosure_mode,
+            recipient=recipient_from_provider(config.provider),
         )
         shell_registrar = _shell_registrar(config)
         builtin_registry = build_verified_coding_tool_registry(
@@ -1938,6 +1964,7 @@ def _docker_profile(
         producer_rules=item.producer_rules,
         scratch_policy_ref=item.scratch_policy_ref,
         budget_policy_ref=item.budget_policy_ref,
+        data_contact=item.data_contact,
     )
 
 
@@ -1967,6 +1994,7 @@ def _host_profile(item: TestProfileConfig) -> CommandProfile:
         producer_rules=item.producer_rules,
         scratch_policy_ref=item.scratch_policy_ref,
         budget_policy_ref=item.budget_policy_ref,
+        data_contact=item.data_contact,
     )
 
 
@@ -1982,7 +2010,10 @@ def _connect_mcp_servers(
     try:
         for server_config in config.mcp_servers:
             transport, session, catalog, adapter = _connect_legacy_server(
-                server_config, trace_sink, correlation_id,
+                server_config,
+                trace_sink,
+                correlation_id,
+                disclosure_mode=config.disclosure_mode,
             )
             opened.append(session)
             sessions.append((server_config, session, catalog))
@@ -2001,6 +2032,8 @@ def _connect_legacy_server(
     server_config: McpServerConfig,
     trace_sink: TraceSink,
     correlation_id: object,
+    *,
+    disclosure_mode=None,
 ):
     # Connect one pre-I6 (fixture stdio) server exactly as before.
     transport = StdioTransport(
@@ -2039,6 +2072,11 @@ def _connect_legacy_server(
             if server_config.tool_allowlist is not None
             else None
         ),
+        **(
+            {}
+            if disclosure_mode is None
+            else {"disclosure_mode": disclosure_mode}
+        ),
     )
     catalog = session.connect()
     adapter = build_mcp_registry(session, catalog)
@@ -2060,7 +2098,10 @@ def _connect_execution_mcp_servers(
         for server_config in config.mcp_servers:
             if server_config.execution_profile is None:
                 transport, session, catalog, adapter = _connect_legacy_server(
-                    server_config, control.trace_sink, control.correlation_id,
+                    server_config,
+                    control.trace_sink,
+                    control.correlation_id,
+                    disclosure_mode=config.disclosure_mode,
                 )
             else:
                 transport, session, catalog, adapter = _connect_activated_server(
@@ -2157,6 +2198,7 @@ def _connect_activated_server(
         trace_sink=control.trace_sink,
         correlation_id=control.correlation_id,
         launch_identity=plan.identity,
+        disclosure_mode=control.config.disclosure_mode,
     )
     try:
         catalog = session.connect()

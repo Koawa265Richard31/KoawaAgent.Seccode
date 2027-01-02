@@ -99,6 +99,9 @@ class CommandProfile:
     producer_rules: tuple[str, ...] = ()
     scratch_policy_ref: str | None = None
     budget_policy_ref: str | None = None
+    # Issue #57: the data source's honest contact declaration; unknown is
+    # the fail-closed default (never inferred by the caller).
+    data_contact: str = "unknown"
     # WP-C v1: fixed input manifest - non-empty runs in an isolated
     # ephemeral workspace (read-only candidate copies + private scratch).
     workspace_manifest: tuple[str, ...] = ()
@@ -118,11 +121,16 @@ class CommandProfile:
             ):
                 raise CommandRunnerError("invalid_workspace_manifest")
         from .output_policy import ReleaseRule
+        from .release_contracts import DataContact
 
         try:
             ReleaseRule(fields=self.release_fields, sensitive=self.sensitive)
         except (ValueError, TypeError):
             raise CommandRunnerError("invalid_release_contract") from None
+        try:
+            DataContact(self.data_contact)
+        except ValueError:
+            raise CommandRunnerError("invalid_data_contact") from None
         if (
             not isinstance(self.argv, tuple)
             or not self.argv
@@ -304,6 +312,7 @@ class TrustedCommandRunner:
         """
 
         from .release_contracts import (
+            DataContact,
             ProfileContractError,
             ProfileReleaseContract,
             ReleaseMode,
@@ -325,6 +334,7 @@ class TrustedCommandRunner:
                 producer_rules=profile.producer_rules,
                 scratch_policy_ref=profile.scratch_policy_ref,
                 budget_policy_ref=profile.budget_policy_ref,
+                data_contact=DataContact(profile.data_contact),
                 sensitive=profile.sensitive,
             )
         except ProfileContractError as error:

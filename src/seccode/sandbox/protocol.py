@@ -172,6 +172,9 @@ class SandboxCommandProfile:
     producer_rules: tuple[str, ...] = ()
     scratch_policy_ref: str | None = None
     budget_policy_ref: str | None = None
+    # Issue #57: the data source's honest contact declaration (mirrors
+    # CommandProfile); unknown is the fail-closed default.
+    data_contact: str = "unknown"
 
     def __post_init__(self) -> None:
         if not isinstance(self.profile_id, str) or not _PROFILE_ID.fullmatch(
@@ -179,11 +182,16 @@ class SandboxCommandProfile:
         ):
             raise SandboxError("invalid_sandbox_profile")
         from ..verification.output_policy import ReleaseRule
+        from ..verification.release_contracts import DataContact
 
         try:
             ReleaseRule(fields=self.release_fields, sensitive=self.sensitive)
         except (ValueError, TypeError):
             raise SandboxError("invalid_release_contract") from None
+        try:
+            DataContact(self.data_contact)
+        except ValueError:
+            raise SandboxError("invalid_data_contact") from None
         if not isinstance(self.argv, tuple) or not 1 <= len(self.argv) <= 128:
             raise SandboxError("invalid_sandbox_command")
         total_bytes = 0

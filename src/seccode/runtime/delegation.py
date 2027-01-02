@@ -472,7 +472,11 @@ def _child_test_recorder(assembled, workspace: ChildWorkspace) -> ChildTestRecor
         _logger.warning("delegation child test runner unavailable: %r", error)
         return None
     return ChildTestRecorder(
-        runner, workspace, required_profiles=config.required_test_profiles or (),
+        runner,
+        workspace,
+        required_profiles=config.required_test_profiles or (),
+        # Issue #57: 子回合与父级继承同一披露模式,测试回执按接触范围出具。
+        disclosure_mode=config.disclosure_mode,
     )
 
 

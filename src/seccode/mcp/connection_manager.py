@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
+from ..disclosure import DisclosureMode
 from ..recovery.redaction import redact_text
 from .protocol import (
     INITIALIZE,
@@ -121,11 +122,16 @@ class McpSession:
         fault_port: FaultPort = NO_OP_FAULT_PORT,
         # D25: admin-declared subset of server tool names to bind (None=all).
         tool_allowlist: frozenset[str] | None = None,
+        # Issue #57: the configured model disclosure mode; restricted mode
+        # caps MCP receipts at the fixed metadata fields (no excerpt).
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
     ) -> None:
         from .tool_binding import _TOOL_NAME
 
         if not isinstance(server_id, str) or not _TOOL_NAME.fullmatch(server_id):
             raise McpSessionError("invalid_mcp_server_id")
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
         for method in ("open", "send", "read", "close"):
             if not callable(getattr(transport, method, None)):
                 raise TypeError(f"transport must implement {method}()")
@@ -174,6 +180,7 @@ class McpSession:
         self._legacy_trace_store = trace_store
         self._correlation_id = correlation_id
         self._launch_identity = launch_identity
+        self._disclosure_mode = disclosure_mode
         if not callable(getattr(fault_port, "hit", None)):
             raise TypeError("fault_port must implement FaultPort")
         self._fault_port = fault_port
@@ -206,6 +213,12 @@ class McpSession:
     @property
     def launch_identity(self):
         return self._launch_identity
+
+    @property
+    def disclosure_mode(self) -> DisclosureMode:
+        """The configured model disclosure mode (issue #57 receipt cap)."""
+
+        return self._disclosure_mode
 
     @property
     def launch_identity_digest(self) -> str | None:
@@ -698,6 +711,9 @@ def bind_tool_handler(session: McpSession, binding: McpBinding):
         # A2 (WP-C §8): the fixed metadata envelope, optionally widened by an
         # explicit per server/tool release rule (bounded excerpt requires an
         # audience contract).  No rule keeps exactly the WP-1 behaviour.
+        # Issue #57: restricted disclosure treats MCP results as external
+        # body content - the receipt keeps the fixed metadata fields and the
+        # excerpt stays operator-side.
         from .release_rules import build_envelope
 
         envelope = build_envelope(
@@ -706,6 +722,7 @@ def bind_tool_handler(session: McpSession, binding: McpBinding):
             redacted_body=redacted,
             is_error=bool(result.is_error),
             rule=_mcp_release_rule(binding),
+            disclosure_mode=session.disclosure_mode,
         )
         content = json.dumps(
             envelope,

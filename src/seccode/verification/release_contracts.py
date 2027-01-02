@@ -14,6 +14,15 @@ prescribes (never by inferring permissions):
 - release_fields unlisted                 -> fields are not shown to the model
 - scratch_policy_ref missing              -> scratch-requiring runs not started
 - budget_policy_ref missing               -> budget-dependent capabilities off
+- data_contact missing                    -> unknown (never inferred): under
+  restricted disclosure the receipt is the fixed unconfirmed-contact notice
+
+`data_contact` (issue #57) is the DATA SOURCE's own honest declaration of
+what the profile actually touches: ``disclosable`` (shareable code and
+synthetic data only), ``real`` (real environment configuration or real
+business data) or ``unknown``.  The caller never guesses it; the receipt and
+the published projection persist it so historical reads can re-adjudicate
+under the current mode instead of trusting the verdict from production time.
 
 §4: the model receipt is a DISTINCT object from the local execution record.
 States are never merged:
@@ -40,6 +49,27 @@ from enum import StrEnum
 from .output_policy import POLICY_VERSION
 
 RECEIPT_SCHEMA_VERSION = "result-receipt-v1"
+
+class DataContact(StrEnum):
+    """§2 data-contact declaration: what the profile actually touches.
+
+    Declared by the data source (the profile config), never inferred by the
+    caller.  ``UNKNOWN`` is the fail-closed default: an undeclared profile
+    cannot claim disclosable contact.
+    """
+
+    DISCLOSABLE = "disclosable"
+    REAL = "real"
+    UNKNOWN = "unknown"
+
+
+# Fixed contact-unconfirmed state (issue #57, restricted disclosure row 3):
+# the Runtime cannot confirm the run's contact range, so nothing derived from
+# the run is disclosed.  Distinct from failure and from the local_only
+# withheld state (different cause, same fail-closed direction); the model may
+# ask the operator to review the declaration, it is not a test verdict.
+CONTACT_UNCONFIRMED = "contact_unconfirmed"
+CONTACT_UNCONFIRMED_MESSAGE = "未确认测试接触内容,诊断不可披露。"
 
 # producer_rules (contracts.md §2): entries of the form
 #   "field@producer"                      -> release field as produced
@@ -148,6 +178,8 @@ class ProfileReleaseContract:
     producer_rules: tuple[str, ...] = ()
     scratch_policy_ref: str | None = None
     budget_policy_ref: str | None = None
+    # Issue #57: the data source's own contact declaration (see DataContact).
+    data_contact: DataContact = DataContact.UNKNOWN
     sensitive: bool = False
 
     def __post_init__(self) -> None:
@@ -176,6 +208,8 @@ class ProfileReleaseContract:
         except (TypeError, ValueError):
             raise ProfileContractError("invalid_producer_rules") from None
         object.__setattr__(self, "producer_rules", parsed_rules)
+        if not isinstance(self.data_contact, DataContact):
+            raise ProfileContractError("invalid_data_contact")
         if not isinstance(self.sensitive, bool):
             raise TypeError("sensitive must be bool")
 
@@ -262,10 +296,16 @@ def build_receipt(
     missing_dependencies: tuple[str, ...] = (),
     collection_regression: tuple[int, int | None] | None = None,
     isolation: str | None = None,
+    data_contact: DataContact | None = None,
 ) -> dict:
     """§4 receipt: generated FROM the release contract, never a serialization
     of the local execution record.  States stay separate; unauthorized
-    diagnostics collapse to the fixed unavailable hint without reasons."""
+    diagnostics collapse to the fixed unavailable hint without reasons.
+
+    ``data_contact`` rides as provenance whenever the caller hands it in
+    (issue #57): the contact declaration is persisted with the receipt and
+    the published projection so historical reads re-adjudicate under the
+    current disclosure mode instead of trusting the production-time verdict."""
 
     mode = effective_release_mode(
         contract.release_mode, contract, environment_verified=environment_verified
@@ -334,6 +374,8 @@ def build_receipt(
         "profile_id": contract.profile_id,
         "test_output_policy": POLICY_VERSION,
     }
+    if data_contact is not None:
+        receipt["data_contact"] = data_contact.value
     if mode is ReleaseMode.LOCAL_ONLY:
         receipt["availability"] = "result_withheld"
         receipt["human_required"] = True

@@ -43,6 +43,7 @@ from ..editing.protocol import (
 from ..editing.tools import register_patch_tool
 from ..editing.transaction import AtomicPatchWorkspace
 from ..execution.loop import ToolExecutionResult
+from ..disclosure import DisclosureMode
 from ..tools.errors import ToolConfigurationError, tool_error_result
 from ..tools.repository import (
     RepositoryToolLimits,
@@ -1164,9 +1165,14 @@ def _reportable_side_effect(path: str) -> bool:
 class ChildTestRecorder:
     """编码子回合的测试面:父级同一个运行器绑定在副本上,外加证据记录。"""
 
-    def __init__(self, runner, workspace: ChildWorkspace, *, required_profiles=()) -> None:
+    def __init__(
+        self, runner, workspace: ChildWorkspace, *, required_profiles=(),
+        disclosure_mode=None,
+    ) -> None:
         self._workspace = workspace
         self._required_profiles = tuple(required_profiles)
+        # Issue #57: 子回合继承的披露模式;回执与父级同一条契约路径出具。
+        self._disclosure_mode = disclosure_mode
         self.runner = _EvidenceRunner(runner, workspace)
         self._verification = VerificationLedger(
             _CopyGitFacade(), profile_ids=runner.profile_ids,
@@ -1180,6 +1186,11 @@ class ChildTestRecorder:
             verification=self._verification,
             limits=D5ToolLimits(),
             release_contracts=getattr(self.runner, "release_contract", None),
+            disclosure_mode=(
+                self._disclosure_mode
+                if self._disclosure_mode is not None
+                else DisclosureMode.FULL
+            ),
         )
 
     def evidence(self) -> ChildTestEvidence:

@@ -317,6 +317,10 @@ class TestProfileConfig:
     producer_rules: tuple[str, ...] = ()
     scratch_policy_ref: str | None = None
     budget_policy_ref: str | None = None
+    # Issue #57: the data source's honest contact declaration; unknown is
+    # the fail-closed default (an undeclared profile cannot claim it only
+    # touched shareable code and synthetic data).
+    data_contact: str = "unknown"
     # WP-C v1: fixed input manifest - non-empty runs in an isolated
     # ephemeral workspace (read-only candidate copies + private scratch).
     workspace_manifest: tuple[str, ...] = ()
@@ -325,11 +329,16 @@ class TestProfileConfig:
         if not _PROFILE_ID.fullmatch(self.profile_id):
             raise RuntimeConfigError("invalid_test_profile")
         from ..verification.output_policy import ReleaseRule
+        from ..verification.release_contracts import DataContact
 
         try:
             ReleaseRule(fields=self.release_fields, sensitive=self.sensitive)
         except (ValueError, TypeError):
             raise RuntimeConfigError("invalid_release_contract") from None
+        try:
+            DataContact(self.data_contact)
+        except ValueError:
+            raise RuntimeConfigError("invalid_data_contact") from None
         if self.sensitive and not self.candidate_admission_ref:
             # §2: without an admission reference, sensitive validation stays
             # closed (capability refusal, not a hard config error at parse).

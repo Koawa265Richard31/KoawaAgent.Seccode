@@ -28,6 +28,10 @@ from .finalization import VerificationError, VerificationLedger, VerificationLim
 from .git import GitDiffSnapshot, GitFacade, GitFacadeError, GitLimits
 from . import output_policy
 from .release_contracts import (
+    CONTACT_UNCONFIRMED,
+    CONTACT_UNCONFIRMED_MESSAGE,
+    RECEIPT_SCHEMA_VERSION,
+    DataContact,
     ProfileReleaseContract,
     ReleaseMode,
     apply_producer_rules,
@@ -129,7 +133,10 @@ class _VerificationTools:
         dependency_scope: DependencyScope | None = None,
         workspace_scope: Mapping[str, str] | None = None,
         delivery_status: Callable[[], dict[str, Any] | None] | None = None,
+        disclosure_mode: DisclosureMode = DisclosureMode.FULL,
     ) -> None:
+        if not isinstance(disclosure_mode, DisclosureMode):
+            raise TypeError("disclosure_mode must be DisclosureMode")
         self._runner = runner
         self._git = git
         self._verification = verification
@@ -138,6 +145,9 @@ class _VerificationTools:
         # runners without the accessor (non-contract test doubles) keep the
         # legacy safe-diagnostic receipt shape.
         self._release_contracts = release_contracts
+        # Issue #57: the current disclosure mode caps what the contract
+        # may release; the contact range comes from the profile itself.
+        self._disclosure_mode = disclosure_mode
         self._workspace_scope = workspace_scope
         self._delivery_status = delivery_status
         # Withheld-retest gate state: (run_id, profile_id) -> generation at
@@ -461,6 +471,14 @@ class _VerificationTools:
         allows.  The legacy legacy meta fields (test_output_visibility /
         isolated_workspace / diagnostics_excerpt) ride the diagnostic body
         under limited/detailed so isolation provenance survives contracts.
+
+        Issue #57: under RESTRICTED disclosure the profile's own contact
+        declaration (``data_contact``) picks the receipt class - confirmed
+        disclosable contact keeps the run status and the evidenced failing
+        assertions while the stack head becomes reference-only diagnostics;
+        known real-environment/real-data contact keeps contract-approved
+        fixed fields only; an unconfirmable contact range yields the fixed
+        notice.  Full mode is unchanged.
         """
 
         if contract is None:
@@ -468,6 +486,36 @@ class _VerificationTools:
             # receipt path fails closed as well.
             return _bounded_json(
                 output_policy.withheld_receipt(result.profile_id),
+                self._limits.max_tool_result_chars,
+            )
+
+        restricted = self._disclosure_mode is DisclosureMode.RESTRICTED
+        contact = contract.data_contact
+        if contact is DataContact.DISCLOSABLE and result.inputs_changed:
+            # The frozen-input premise broke mid-run: this run no longer
+            # provably touched only the declared shareable inputs, so the
+            # declaration cannot be confirmed for it.
+            contact = DataContact.UNKNOWN
+        if restricted and contact is DataContact.UNKNOWN:
+            # Restricted row 3: the contact range cannot be confirmed, so
+            # nothing derived from the run is disclosed - the fixed notice
+            # only.  Distinct from failure and from the local_only withheld
+            # state (no execution status at all): the retest gate is not
+            # triggered and the model may ask the operator to review the
+            # declaration instead of probe-retesting.
+            return _bounded_json(
+                {
+                    "schema_version": RECEIPT_SCHEMA_VERSION,
+                    "availability": CONTACT_UNCONFIRMED,
+                    "message": CONTACT_UNCONFIRMED_MESSAGE,
+                    "applicability": {
+                        "profile_id": contract.profile_id,
+                        "profile_version": contract.profile_version,
+                    },
+                    "profile_id": contract.profile_id,
+                    "test_output_policy": output_policy.POLICY_VERSION,
+                    "data_contact": contact.value,
+                },
                 self._limits.max_tool_result_chars,
             )
 
@@ -495,6 +543,7 @@ class _VerificationTools:
             contract.release_mode, contract, environment_verified=environment_verified
         )
         diagnostic: dict = {}
+        reference_stack: dict | None = None
         if mode in (ReleaseMode.LIMITED, ReleaseMode.DETAILED):
             diagnostic = output_policy.safe_diagnostics(result)
             # Execution identity fields are releasable structured provenance
@@ -518,16 +567,47 @@ class _VerificationTools:
             # discloses a BOUNDED failure excerpt - assertion lines and the
             # head of the first traceback only.  Without it a real failing
             # test is undebuggable (exit code alone cannot locate the fault);
-            # the full body still never leaves the operator side.
+            # the full body still never leaves the operator side.  Restricted
+            # row 2: a profile known to touch real environment configuration
+            # or real business data keeps the contract-approved fixed fields
+            # only - the output body (logs, query results, stack) stays local.
             if (
                 mode is ReleaseMode.DETAILED
                 and not contract.sensitive
                 and verdict in ("failed", "unknown")
+                and not (restricted and contact is DataContact.REAL)
             ):
-                from ..sandbox.test_workspace import extract_diagnostics
+                from ..sandbox.test_workspace import (
+                    extract_diagnostics,
+                    extract_failure_diagnostics,
+                )
 
                 combined = (result.stdout or "") + "\n" + (result.stderr or "")
-                diagnostic["diagnostics_excerpt"] = extract_diagnostics(combined)
+                if restricted:
+                    # Restricted row 1: the FIRST receipt carries the run
+                    # status and the failing assertions with their evidenced
+                    # test file/line; the stack head is NOT in this receipt -
+                    # it rides reference-only diagnostics, is stripped from
+                    # the delivery, is persisted with the projection, and is
+                    # readable through the result-reference chain afterwards.
+                    failure = extract_failure_diagnostics(combined)
+                    diagnostic["diagnostics_excerpt"] = {
+                        "assertions": [
+                            {
+                                "text": entry["text"],
+                                "file": entry["file"],
+                                "line": entry["line"],
+                            }
+                            for entry in failure["assertions"]
+                        ],
+                        "excerpt_lines": failure["excerpt_lines"],
+                    }
+                    reference_stack = {
+                        "stack_head": failure["stack_head"],
+                        "excerpt_lines": failure["excerpt_lines"],
+                    }
+                else:
+                    diagnostic["diagnostics_excerpt"] = extract_diagnostics(combined)
             # §2 release_fields: unlisted fields are not shown.
             if contract.release_fields is not None:
                 diagnostic = {
@@ -554,7 +634,16 @@ class _VerificationTools:
             missing_dependencies=names,
             collection_regression=collection_regression,
             isolation=isolation,
+            data_contact=contact,
         )
+        # The reference-only stack is the SAME body class as the excerpt
+        # slot: it releases only when the contract approved that slot AND
+        # the excerpt survived the §2 release_fields / producer_rules
+        # filters.  A contract that excludes the excerpt keeps this stack
+        # local too - it is never reachable through the reference read
+        # either (unlisted fields are not shown to the model).
+        if reference_stack is not None and "diagnostics_excerpt" in diagnostic:
+            receipt["reference_diagnostics"] = reference_stack
         return _bounded_json(receipt, self._limits.max_tool_result_chars)
 
     def _diff_json(self, diff: GitDiffSnapshot) -> str:
@@ -697,6 +786,7 @@ def build_verified_coding_tool_registry(
             workspace_scope=workspace_scope,
             delivery_status=delivery_status,
             include_git_tools=include_repository_wide_tools,
+            disclosure_mode=disclosure_mode,
         )
         if plan_board is not None:
             register_plan_tool(registry, plan_board)
@@ -740,16 +830,19 @@ def register_test_tool(
     verification: VerificationLedger,
     limits: D5ToolLimits,
     release_contracts: _ContractResolver | None = None,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
 ) -> None:
     """只登记 ``run_test_profile``;回执的出具方式与父级工具目录里的那一个相同。
 
-    编码子回合用它在自己的副本上跑测试:运行器、账本和发布契约解析由调用方给。
+    编码子回合用它在自己的副本上跑测试:运行器、账本和发布契约解析由调用方给;
+    披露模式沿用子回合继承的配置,回执按同一契约路径出具。
     """
 
     _register_run_test_tool(
         registry,
         _VerificationTools(
             runner, git, verification, limits, release_contracts=release_contracts,
+            disclosure_mode=disclosure_mode,
         ),
     )
 
@@ -765,6 +858,7 @@ def _register_verification_tools(
     workspace_scope: Mapping[str, str] | None = None,
     delivery_status: Callable[[], dict[str, Any] | None] | None = None,
     include_git_tools: bool = True,
+    disclosure_mode: DisclosureMode = DisclosureMode.FULL,
 ) -> None:
     tools = _VerificationTools(
         runner, git, verification, limits,
@@ -772,6 +866,7 @@ def _register_verification_tools(
         dependency_scope=dependency_scope,
         workspace_scope=workspace_scope,
         delivery_status=delivery_status,
+        disclosure_mode=disclosure_mode,
     )
     _register_run_test_tool(registry, tools)
     empty_schema = {

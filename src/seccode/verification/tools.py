@@ -11,6 +11,8 @@ from typing import Any, Callable, Sequence
 from uuid import UUID
 
 from ..disclosure import DisclosureMode, DisclosureRecipient
+from ..disclosure_approval import DisclosureApprovalService
+from ..errors import AgentError
 from ..execution.loop import ToolExecutionContext, ToolExecutionResult
 from .dependency_preparation import (
     PREP_READY,
@@ -66,6 +68,10 @@ from ..tools.workspace import WorkspacePathResolver
 _MAX_PREPARATION_PLANS_PER_RUN = 2
 _PreparationKey = tuple[str, int, tuple[str, ...], tuple[str, ...]]
 _ContractResolver = Callable[[str], ProfileReleaseContract | None]
+# Issue #58: bounded in-process candidate map (model turn, call) -> fixed
+# excerpts captured at receipt time; the request tool references identities,
+# never supplies content.
+_MAX_DISCLOSURE_CANDIDATES = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +83,13 @@ class RunTestArguments:
 class PreparationArguments:
     profile_id: str
     packages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DisclosureRequestArguments:
+    turn_id: str
+    call_id: str
+    model_turn_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,9 +147,21 @@ class _VerificationTools:
         workspace_scope: Mapping[str, str] | None = None,
         delivery_status: Callable[[], dict[str, Any] | None] | None = None,
         disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+        recipient: DisclosureRecipient | None = None,
+        disclosure_approvals: DisclosureApprovalService | None = None,
     ) -> None:
         if not isinstance(disclosure_mode, DisclosureMode):
             raise TypeError("disclosure_mode must be DisclosureMode")
+        if recipient is not None and not isinstance(
+            recipient, DisclosureRecipient,
+        ):
+            raise TypeError("recipient must be DisclosureRecipient or None")
+        if disclosure_approvals is not None and not isinstance(
+            disclosure_approvals, DisclosureApprovalService,
+        ):
+            raise TypeError(
+                "disclosure_approvals must be DisclosureApprovalService or None",
+            )
         self._runner = runner
         self._git = git
         self._verification = verification
@@ -148,8 +173,15 @@ class _VerificationTools:
         # Issue #57: the current disclosure mode caps what the contract
         # may release; the contact range comes from the profile itself.
         self._disclosure_mode = disclosure_mode
+        # Issue #58: the recipient bound into disclosure-approval requests
+        # (provider + model identity, endpoint recorded only).
+        self._recipient = recipient
+        self._disclosure_approvals = disclosure_approvals
         self._workspace_scope = workspace_scope
         self._delivery_status = delivery_status
+        # Issue #58: fixed-excerpt candidates captured when a receipt is
+        # issued as the contact-unknown notice; keyed by (model turn, call).
+        self._disclosure_candidates: dict[tuple[str, str], dict] = {}
         # Withheld-retest gate state: (run_id, profile_id) -> generation at
         # which the last receipt was WITHHELD.  A re-test at the same
         # generation (no code change since) is probe retesting and is
@@ -237,6 +269,17 @@ class _VerificationTools:
                     self._withheld_marks.pop(
                         (context.run_id, arguments.profile_id), None
                     )
+                if (
+                    isinstance(receipt, dict)
+                    and receipt.get("availability") == CONTACT_UNCONFIRMED
+                    and self._disclosure_approvals is not None
+                ):
+                    # Issue #58: capture the fixed-excerpt candidate while
+                    # the run's own output is still in hand - the model never
+                    # sees it, and the approval request binds it verbatim.
+                    self._remember_disclosure_candidate(
+                        context, result, contract, receipt,
+                    )
             return ToolExecutionResult(receipt_text)
         except (CommandRunnerError, VerificationError) as error:
             return tool_error_result(error.code)
@@ -319,6 +362,105 @@ class _VerificationTools:
                     )
                 replies[key] = dict(payload)
         return ToolExecutionResult(_bounded_json(payload, self._limits.max_tool_result_chars))
+
+    def request_disclosure_approval(
+        self,
+        arguments: DisclosureRequestArguments,
+        *,
+        context: ToolExecutionContext,
+    ) -> ToolExecutionResult:
+        """Issue #58: 为一次 contact_unconfirmed 结果提交唯一的人工审批申请。
+
+        绑定的片段取自 Runtime 出具回执时捕获的候选——模型只能按确切的
+        调用身份引用,不能自带或改写片段内容;接收方取 Runtime 配置的实际
+        接收方(provider + model,endpoint 只记录)。批准只能由本地 CLI 写入,
+        本工具只落申请事件;同一结果已有申请(待审/批准/拒绝/过期)即拒绝。
+        """
+
+        candidate = self._disclosure_candidates.get(
+            (arguments.model_turn_id, arguments.call_id),
+        )
+        if (
+            not isinstance(candidate, dict)
+            or context.turn_id is None
+            or candidate.get("turn_id") != str(arguments.turn_id)
+            or candidate.get("turn_id") != str(context.turn_id)
+        ):
+            return tool_error_result("disclosure_request_source_unavailable")
+        try:
+            record = self._disclosure_approvals.file_request(
+                turn_id=str(candidate["turn_id"]),
+                model_turn_id=arguments.model_turn_id,
+                call_id=arguments.call_id,
+                source_content_sha256=str(candidate["source_content_sha256"]),
+                profile_id=str(candidate["profile_id"]),
+                profile_version=str(candidate["profile_version"]),
+                excerpts=candidate,
+                recipient=self._recipient,
+            )
+        except AgentError as error:
+            if error.code == "disclosure_request_already_filed":
+                return tool_error_result(error.code)
+            raise
+        return ToolExecutionResult(
+            _bounded_json(
+                {
+                    "availability": "disclosure_request_pending",
+                    "request_id": str(record.request_id),
+                    "status": record.status.value,
+                    "human_required": True,
+                    "message": (
+                        "已提交披露人工审批申请,等待本地审阅。"
+                        "批准前诊断保持不可披露;拒绝或过期后不能重复申请。"
+                    ),
+                },
+                self._limits.max_tool_result_chars,
+            )
+        )
+
+    def _remember_disclosure_candidate(
+        self,
+        context: ToolExecutionContext,
+        result: CommandResult,
+        contract: ProfileReleaseContract,
+        receipt: dict,
+    ) -> None:
+        """受限披露下接触范围未确认:把固定片段候选留在本地进程内。
+
+        候选与 #57 第一类回执走同一条有界提取路径(断言 + 栈头),按回合与
+        调用身份存放,从不进入模型可见回执;进程重启后候选丢失,申请工具按
+        稳定错误码拒绝(fail closed)。
+        """
+
+        from ..retrieval.projection import source_digest
+        from ..sandbox.test_workspace import extract_failure_diagnostics
+
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        failure = extract_failure_diagnostics(combined)
+        key = (
+            str(context.call_ref.model_turn_id),
+            context.call_ref.call_id,
+        )
+        while len(self._disclosure_candidates) >= _MAX_DISCLOSURE_CANDIDATES:
+            self._disclosure_candidates.pop(next(iter(self._disclosure_candidates)))
+        self._disclosure_candidates[key] = {
+            "turn_id": (
+                None if context.turn_id is None else str(context.turn_id)
+            ),
+            "source_content_sha256": source_digest(receipt),
+            "profile_id": contract.profile_id,
+            "profile_version": contract.profile_version,
+            "assertions": [
+                {
+                    "text": entry["text"],
+                    "file": entry["file"],
+                    "line": entry["line"],
+                }
+                for entry in failure["assertions"]
+            ],
+            "stack_head": list(failure["stack_head"]),
+            "excerpt_lines": failure["excerpt_lines"],
+        }
 
     def git_status(
         self,
@@ -688,6 +830,7 @@ def build_verified_coding_tool_registry(
     workspace_tools=None,
     disclosure_mode: DisclosureMode = DisclosureMode.FULL,
     recipient: DisclosureRecipient | None = None,
+    disclosure_approvals: DisclosureApprovalService | None = None,
 ) -> CodingToolRegistry:
     """构建 D3 read/search + D4 patch + D5 test/git/finalize 的完整目录。
 
@@ -703,6 +846,12 @@ def build_verified_coding_tool_registry(
         raise TypeError("disclosure_mode must be DisclosureMode")
     if recipient is not None and not isinstance(recipient, DisclosureRecipient):
         raise TypeError("recipient must be DisclosureRecipient or None")
+    if disclosure_approvals is not None and not isinstance(
+        disclosure_approvals, DisclosureApprovalService,
+    ):
+        raise TypeError(
+            "disclosure_approvals must be DisclosureApprovalService or None",
+        )
     if patch_limits.max_file_bytes > repository_limits.max_file_bytes:
         raise ToolConfigurationError("incompatible_coding_tool_limits")
     resolver = WorkspacePathResolver(
@@ -787,6 +936,8 @@ def build_verified_coding_tool_registry(
             delivery_status=delivery_status,
             include_git_tools=include_repository_wide_tools,
             disclosure_mode=disclosure_mode,
+            recipient=recipient,
+            disclosure_approvals=disclosure_approvals,
         )
         if plan_board is not None:
             register_plan_tool(registry, plan_board)
@@ -859,6 +1010,8 @@ def _register_verification_tools(
     delivery_status: Callable[[], dict[str, Any] | None] | None = None,
     include_git_tools: bool = True,
     disclosure_mode: DisclosureMode = DisclosureMode.FULL,
+    recipient: DisclosureRecipient | None = None,
+    disclosure_approvals: DisclosureApprovalService | None = None,
 ) -> None:
     tools = _VerificationTools(
         runner, git, verification, limits,
@@ -867,8 +1020,49 @@ def _register_verification_tools(
         workspace_scope=workspace_scope,
         delivery_status=delivery_status,
         disclosure_mode=disclosure_mode,
+        recipient=recipient,
+        disclosure_approvals=disclosure_approvals,
     )
     _register_run_test_tool(registry, tools)
+    if disclosure_approvals is not None:
+        registry.register(
+            ToolSpec(
+                "request_disclosure_approval",
+                "File the ONE human disclosure-approval request for an "
+                "unconfirmed-contact test result of THIS turn.  Binds the "
+                "exact result, the fixed excerpts the runtime captured "
+                "locally, and the actual recipient.  A human approves or "
+                "denies on the local CLI only; denied or expired results "
+                "stay non-disclosable and cannot be re-requested.",
+                DisclosureRequestArguments,
+                {
+                    "type": "object",
+                    "properties": {
+                        "turn_id": {
+                            "type": "string",
+                            "description": "Turn that produced the result.",
+                            "minLength": 1,
+                            "maxLength": 64,
+                        },
+                        "call_id": {
+                            "type": "string",
+                            "description": "Tool call id of the test call.",
+                            "minLength": 1,
+                            "maxLength": 128,
+                        },
+                        "model_turn_id": {
+                            "type": "string",
+                            "description": "Model turn id of the test call.",
+                            "minLength": 1,
+                            "maxLength": 64,
+                        },
+                    },
+                    "required": ["turn_id", "call_id", "model_turn_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            tools.request_disclosure_approval,
+        )
     empty_schema = {
         "type": "object",
         "properties": {},

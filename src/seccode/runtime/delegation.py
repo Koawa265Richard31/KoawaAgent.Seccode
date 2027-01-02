@@ -193,6 +193,16 @@ MAX_TASK_CHARS: Final[int] = 2048
 #: 的模型上下文,再由父级原样传给 apply_patch。超过即拒绝,该把任务拆小。
 MAX_HANDOVER_PATCH_CHARS: Final[int] = 48_000
 
+#: 会话根固定持有的能力名:线程第一次派单时由 ``_root_for_thread`` 按这组
+#: 名字签发根。冷线程的 scopes 校验也用同一组名字(#75)——校验发生在任何
+#: 写入之前,那时根还不存在,能对照的只有签发时将要持有的名字。只此一份。
+SESSION_ROOT_SCOPES: Final[tuple[str, ...]] = (
+    "workspace.read",
+    "workspace.write",
+    "sandbox.test",
+    "mcp.use",
+)
+
 #: 每个执行器最多记住这么多子回合的结果(按回合取走;没人来取的不会一直堆着)。
 _MAX_KEPT_RESULTS = 64
 
@@ -1160,12 +1170,7 @@ class ThreadDelegationRuntime:
             parent_agent_id=None,
             task_id=f"session-root-{key[:8]}",
             principal_id="root",
-            scopes=(
-                "workspace.read",
-                "workspace.write",
-                "sandbox.test",
-                "mcp.use",
-            ),
+            scopes=SESSION_ROOT_SCOPES,
             context_mode=ContextMode.FRESH,
             thread_id=thread_id,
             semantic_idempotency_key=_session_root_key(key),
@@ -1246,7 +1251,12 @@ class ThreadDelegationRuntime:
         start: str | None,
         idempotency_key: str | None = None,
     ):
-        """Validate every dispatch argument before any Agent or event is written."""
+        """Validate every dispatch argument before any Agent or event is written.
+
+        ``scopes`` is the one argument checked by the caller right after this
+        returns (against the parent's scopes, which need a read-only parent
+        lookup) — still before anything is written (#75).
+        """
 
         if idempotency_key is not None and (
             not isinstance(idempotency_key, str)
@@ -1328,22 +1338,47 @@ class ThreadDelegationRuntime:
         root, root_run = self._root_for_thread(turn.thread_id)
         return root, root_run.run_id
 
-    def _require_dispatch_scopes(self, parent: AgentRecord, scopes) -> None:
+    def _dispatch_parent_scopes(self, turn) -> tuple[str, ...]:
+        """Read-only: the capability names this dispatch's parent will hold.
+
+        Called before anything is written, so it must not sign a session root.
+        A Turn bound to a root Agent's mailbox dispatches as that agent (its
+        persisted scopes); otherwise the dispatch parent is the thread's
+        session root — already issued (read back by its semantic key, the same
+        lookup :meth:`recover_thread` uses) or, on a cold thread, the fixed
+        set :meth:`_root_for_thread` will materialise (#75).
+        """
+
+        bound = self._bound_agent_for_turn(turn)
+        if bound is not None:
+            return bound.scopes
+        root = self._control.find_spawned(
+            parent_agent_id=None,
+            semantic_idempotency_key=_session_root_key(turn.thread_id),
+        )
+        if root is not None:
+            return root.scopes
+        return SESSION_ROOT_SCOPES
+
+    def _require_dispatch_scopes(self, parent_scopes, scopes) -> None:
         """派单显式声明的 scopes 只能点名父级已有的能力名(#75)。
 
+        在任何写入之前调用:``parent_scopes`` 是这次派单的父级将要持有的
+        权限名(父级已在,是它的持久 scopes;冷线程是会话根固定签发的那组)。
         留空不检查(子 Agent 不带额外权限名,沿用既有语义)。子集直接放行;
         越过父级的请求里,词汇之外的名字说明模型在猜权限名,以独立的
-        ``delegation_scope_invalid`` 拒绝(不签发任何子 Agent,回执列出父级
-        已有的权限名),词汇之内的真越权仍交给签发时的既有子集检查,报
+        ``delegation_scope_invalid`` 拒绝(零事件写入,回执列出父级已有的
+        权限名),词汇之内的真越权仍交给签发时的既有子集检查,报
         ``child_scope_escalation``。权限词汇以运行时实际可签发的集合为准:
-        装配配置里的根主体权限,加上父级自己已持有的权限名;装配缺失时退回
-        父级已持有的权限名。不在说明文本里手写清单,避免过期。
+        装配配置里的根主体权限,加上父级已持有的权限名;装配缺失时退回父级
+        已持有的权限名。不在说明文本里手写清单,避免过期。
         """
 
         requested = set(scopes)
-        if not requested or requested.issubset(set(parent.scopes)):
+        held = set(parent_scopes)
+        if not requested or requested.issubset(held):
             return
-        vocabulary = set(parent.scopes)
+        vocabulary = held
         configured = getattr(
             getattr(self._assembled, "config", None), "policy", None,
         )
@@ -1352,7 +1387,7 @@ class ThreadDelegationRuntime:
             vocabulary |= set(configured_scopes)
         if requested.issubset(vocabulary):
             return
-        raise DelegationScopeInvalid(valid_scopes=parent.scopes)
+        raise DelegationScopeInvalid(valid_scopes=parent_scopes)
 
     def _dispatch_result(
         self, child: AgentRecord, message, workspace_start,
@@ -1409,8 +1444,10 @@ class ThreadDelegationRuntime:
                 mode=mode, start=start, idempotency_key=idempotency_key,
             )
         )
+        # #75:scopes 校验赶在任何写入之前——冷线程的会话根也还不签发,
+        # 这里只读地解析"这次派单的父级会持有哪些权限名"来对照。
+        self._require_dispatch_scopes(self._dispatch_parent_scopes(turn), scopes)
         root, root_run_id = self._dispatch_parent(turn)
-        self._require_dispatch_scopes(root, scopes)
         existing = None
         existing_child = None
         existing_message = None

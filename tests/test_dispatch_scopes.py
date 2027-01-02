@@ -7,8 +7,12 @@
 2. 传父权限的子集:照常派单,子 Agent 的持久 scopes 就是声明的子集。
 3. 传超集(权限名真实存在、只是父级没有):仍是 ``child_scope_escalation``。
 
-能力名的判定按运行时实际的合法集合(装配配置的根主体权限 ∪ 父级已持有的
-权限名),测试同时钉住:配置清单比父级权限窄时,父级已有的名字照样能传。
+被拒即零写入对冷线程也成立:scopes 校验发生在任何写入之前——冷线程连
+会话根都不签发,校验对照的是会话根固定会持有的那组能力名
+(``SESSION_ROOT_SCOPES``,与签发共用同一份常量)。测试不预先签发会话根来
+绕开这条路径。能力名的判定按运行时实际的合法集合(装配配置的根主体权限
+∪ 父级已持有的权限名),测试同时钉住:配置清单比父级权限窄时,父级已有
+的名字照样能传。
 """
 
 from __future__ import annotations
@@ -43,10 +47,12 @@ from seccode.model.protocol import (
 )
 from seccode.runtime.config import PolicyConfig
 from seccode.runtime.delegation import (
+    SESSION_ROOT_SCOPES,
     DelegationArguments,
     DelegationScopeInvalid,
     DelegationTool,
     ThreadDelegationRuntime,
+    _session_root_key,
 )
 
 
@@ -128,16 +134,30 @@ class DispatchScopeRefusalTest(unittest.TestCase):
         self.turn = self.runtime.create_turn(
             thread.thread_id, "delegate", expected_thread_version=thread.version,
         )
-        # 预签发会话根:让"被拒即零写入"的断言覆盖全部事件,而不是把根的
-        # 签发也算进差异。
-        self.root, _ = delegation._root_for_thread(thread.thread_id)
+        # 不预签发会话根:被拒派单的零写入断言必须覆盖"冷线程连根都不签发"
+        # 这条路径(#75 审查意见),根要么由被测派单自己签发,要么不存在。
 
     def _events(self) -> int:
         return len(self.store.read_all(after_position=0, limit=10_000))
 
-    def test_an_unknown_scope_name_is_refused_and_issues_no_child(self) -> None:
-        # 验收 1:不存在的权限名不是越权,是猜错的名字;错误码独立且回执
-        # 列出父级已有的权限名。修复前这一请求报 child_scope_escalation。
+    def _session_root_in_store(self):
+        return self.control.find_spawned(
+            parent_agent_id=None,
+            semantic_idempotency_key=_session_root_key(self.turn.thread_id),
+        )
+
+    def _warm_thread_with_a_successful_dispatch(self):
+        """用一次放行的派单把会话根真实签发出来(而不是测试里手工预签发)。"""
+
+        outcome = self.delegation.run_delegation(
+            turn_id=self.turn.turn_id, task="inspect", scopes=["workspace.read"],
+        )
+        return self.control.graph.load(UUID(outcome["child_agent_id"]))
+
+    def test_a_rejected_dispatch_on_a_cold_thread_writes_nothing(self) -> None:
+        # 冷线程上的第一次派单就被拒:零事件写入,会话根也不签发——校验在
+        # 任何写入之前,对照的是会话根固定会持有的那组能力名。修复前这次
+        # 派单先签发根(spawn + attempt 两条事件)才被拒。
         before = self._events()
 
         with self.assertRaises(AgentError) as failure:
@@ -147,19 +167,24 @@ class DispatchScopeRefusalTest(unittest.TestCase):
 
         self.assertEqual("delegation_scope_invalid", failure.exception.code)
         self.assertEqual(
-            tuple(sorted(self.root.scopes)),
+            tuple(sorted(SESSION_ROOT_SCOPES)),
             getattr(failure.exception, "valid_scopes", None),
         )
-        # 不签发任何子 Agent:事件零新增,根下没有派生的子 Agent。
         self.assertEqual(before, self._events())
-        self.assertEqual([], self.control.graph.children(self.root.agent_id))
+        self.assertIsNone(self._session_root_in_store())
+        self.assertEqual({}, self.delegation._roots)
 
-    def test_an_unknown_name_is_refused_against_the_attached_vocabulary(self) -> None:
-        # 同一判定接上装配后照旧:词汇来自配置的根主体权限 ∪ 父级权限,
-        # 不是说明文本里的手写清单。
-        self.delegation.attach(SimpleNamespace(
-            config=SimpleNamespace(policy=PolicyConfig()),
-        ))
+    def test_an_unknown_scope_name_is_refused_and_issues_no_child(self) -> None:
+        # 验收 1:不存在的权限名不是越权,是猜错的名字;错误码独立且回执
+        # 列出父级已有的权限名。修复前这一请求报 child_scope_escalation。
+        # 父级已存在(由一次放行的派单签发),校验读它的持久 scopes。
+        self._warm_thread_with_a_successful_dispatch()
+        root = self._session_root_in_store()
+        self.assertIsNotNone(root)
+        children_before = [
+            child.agent_id for child in self.control.graph.children(root.agent_id)
+        ]
+        before = self._events()
 
         with self.assertRaises(AgentError) as failure:
             self.delegation.run_delegation(
@@ -168,10 +193,36 @@ class DispatchScopeRefusalTest(unittest.TestCase):
 
         self.assertEqual("delegation_scope_invalid", failure.exception.code)
         self.assertEqual(
-            tuple(sorted(self.root.scopes)),
+            tuple(sorted(root.scopes)),
             getattr(failure.exception, "valid_scopes", None),
         )
-        self.assertEqual([], self.control.graph.children(self.root.agent_id))
+        # 不签发任何子 Agent:事件零新增,根下的子 Agent 一个不多。
+        self.assertEqual(before, self._events())
+        self.assertEqual(
+            children_before,
+            [child.agent_id for child in self.control.graph.children(root.agent_id)],
+        )
+
+    def test_an_unknown_name_is_refused_against_the_attached_vocabulary(self) -> None:
+        # 同一判定接上装配后照旧:词汇来自配置的根主体权限 ∪ 父级权限,
+        # 不是说明文本里的手写清单。
+        self.delegation.attach(SimpleNamespace(
+            config=SimpleNamespace(policy=PolicyConfig()),
+        ))
+        before = self._events()
+
+        with self.assertRaises(AgentError) as failure:
+            self.delegation.run_delegation(
+                turn_id=self.turn.turn_id, task="inspect", scopes=["read"],
+            )
+
+        self.assertEqual("delegation_scope_invalid", failure.exception.code)
+        self.assertEqual(
+            tuple(sorted(SESSION_ROOT_SCOPES)),
+            getattr(failure.exception, "valid_scopes", None),
+        )
+        self.assertEqual(before, self._events())
+        self.assertIsNone(self._session_root_in_store())
 
     def test_a_subset_of_the_parent_scopes_is_accepted(self) -> None:
         # 验收 2:子集照常派单,持久事实就是声明的子集。
